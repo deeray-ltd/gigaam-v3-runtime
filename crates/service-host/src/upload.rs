@@ -9,10 +9,10 @@
 
 //! Owned encoded batch input and incremental upload spooling.
 
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 use axum::body::Bytes;
-use gigaam_audio::{FileDecoder, FileDecoders};
+use gigaam_audio::{AudioContext, AudioError, FileDecoder, FileDecoders};
 
 use crate::batch::UploadReservation;
 use crate::scratch::ScratchFile;
@@ -39,6 +39,23 @@ impl BatchInput {
         self.len == 0
     }
 
+    pub(crate) fn open_with_context(
+        self,
+        decoders: FileDecoders,
+        format_hint: Option<&str>,
+        context: AudioContext,
+    ) -> Result<FileDecoder, AudioError> {
+        match self.storage {
+            Storage::Memory(bytes) => {
+                decoders.open_with_context(Box::new(Cursor::new(bytes)), format_hint, context)
+            }
+            Storage::Spool(file) => {
+                decoders.open_with_context(Box::new(SpoolSource(file)), format_hint, context)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn open(
         self,
         decoders: FileDecoders,
@@ -48,6 +65,27 @@ impl BatchInput {
             Storage::Memory(bytes) => decoders.open(Box::new(Cursor::new(bytes)), format_hint),
             Storage::Spool(file) => decoders.open(Box::new(file), format_hint),
         }
+    }
+}
+
+// Retain retryable interruptions and classify actual upload-file failures as storage.
+fn spool_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Interrupted {
+        error
+    } else {
+        AudioError::Storage(error.to_string()).into_io()
+    }
+}
+
+struct SpoolSource(ScratchFile);
+impl Read for SpoolSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes).map_err(spool_error)
+    }
+}
+impl Seek for SpoolSource {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position).map_err(spool_error)
     }
 }
 
@@ -162,5 +200,21 @@ mod tests {
             .append(wav)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod spool_error_tests {
+    use super::*;
+
+    #[test]
+    fn interruption_remains_retryable_and_storage_is_typed() {
+        let interrupted = spool_error(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+        assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+        let storage = spool_error(io::Error::other("disk"));
+        assert_eq!(
+            AudioError::from_input_io(storage),
+            AudioError::Storage("disk".into())
+        );
     }
 }

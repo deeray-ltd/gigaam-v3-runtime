@@ -12,7 +12,7 @@
 use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 
-use crate::{ChannelAudio, ChannelCount, DecodedAudio, SampleRate};
+use crate::{AudioError, ChannelAudio, ChannelCount, DecodedAudio, SampleRate};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AudioMetadata {
@@ -88,6 +88,12 @@ impl<T: Read + Seek + Send + Sync> AudioFile for T {}
 pub trait FileChunkReader: Send {
     fn metadata(&self) -> AudioMetadata;
     fn next_audio(&mut self, max_frames: NonZeroUsize) -> Result<Option<DecodedAudio>, String>;
+    fn next_audio_typed(
+        &mut self,
+        max_frames: NonZeroUsize,
+    ) -> Result<Option<DecodedAudio>, AudioError> {
+        self.next_audio(max_frames).map_err(AudioError::Input)
+    }
 }
 
 /// Pulls source-rate, physical-channel chunks from an encoded file.
@@ -96,12 +102,13 @@ pub struct FileDecoder {
     metadata: AudioMetadata,
     next_frame: u64,
     state: FileState,
+    source_fault: Option<crate::context::SourceFault>,
 }
 
 enum FileState {
     Active,
     Eof,
-    Failed(String),
+    Failed(AudioError),
 }
 
 impl FileDecoder {
@@ -112,32 +119,54 @@ impl FileDecoder {
             metadata,
             next_frame: 0,
             state: FileState::Active,
+            source_fault: None,
         }
+    }
+
+    pub(crate) fn set_source_fault(&mut self, fault: crate::context::SourceFault) {
+        self.source_fault = Some(fault);
     }
 
     pub const fn metadata(&self) -> AudioMetadata {
         self.metadata
     }
     pub fn next_chunk(&mut self, max_frames: NonZeroUsize) -> Result<Option<DecodedChunk>, String> {
+        self.next_chunk_typed(max_frames)
+            .map_err(|error| error.to_string())
+    }
+    pub fn next_chunk_typed(
+        &mut self,
+        max_frames: NonZeroUsize,
+    ) -> Result<Option<DecodedChunk>, AudioError> {
         match &self.state {
             FileState::Active => {}
             FileState::Eof => return Ok(None),
             FileState::Failed(error) => return Err(error.clone()),
         }
-        let result = self.source.next_audio(max_frames);
+        if let Some(error) = self.source_fault.as_ref().and_then(|fault| fault.get()) {
+            self.state = FileState::Failed(error.clone());
+            return Err(error);
+        }
+        let result = self.source.next_audio_typed(max_frames);
+        if let Some(error) = self.source_fault.as_ref().and_then(|fault| fault.get()) {
+            let error = error.with_terminal_diagnostic(result.as_ref().err());
+            self.state = FileState::Failed(error.clone());
+            return Err(error);
+        }
         match result {
             Ok(Some(audio)) => {
                 if audio.frames() > max_frames.get()
                     || audio.sample_rate() != self.metadata.sample_rate()
                     || audio.channels().len() != self.metadata.channel_count().get()
                 {
-                    let error =
+                    let error = AudioError::Input(
                         "file decoder chunk violates its declared audio metadata or frame limit"
-                            .to_owned();
+                            .to_owned(),
+                    );
                     self.state = FileState::Failed(error.clone());
                     return Err(error);
                 }
-                let chunk = DecodedChunk::new(self.next_frame, audio)?;
+                let chunk = DecodedChunk::new(self.next_frame, audio).map_err(AudioError::Input)?;
                 self.next_frame = chunk.end_frame();
                 Ok(Some(chunk))
             }

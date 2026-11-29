@@ -204,7 +204,17 @@ pub(crate) fn run(
         .map_err(|error| format!("warmup: {error}"))?;
     let loading_elapsed = started.elapsed();
 
-    let loaded = crate::audio_io::open(&invocation.input)?;
+    let audio_scratch = scratch.clone();
+    let audio_context = gigaam_audio::AudioContext::new(
+        || Ok(()),
+        move || {
+            audio_scratch
+                .create()
+                .map(|file| Box::new(file) as Box<dyn gigaam_audio::AudioScratch>)
+                .map_err(|error| gigaam_audio::AudioError::Storage(error.to_string()))
+        },
+    );
+    let loaded = crate::audio_io::open_with_context(&invocation.input, audio_context)?;
     let source_rate = loaded.metadata().sample_rate().hertz();
     let mut audio = ReplayAudio::prepare(
         loaded,
