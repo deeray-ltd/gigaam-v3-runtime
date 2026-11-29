@@ -705,3 +705,18 @@ fn beam_evidence_refuses_legacy_format_before_package_or_native_work() {
         "beam evidence compatibility",
     );
 }
+
+#[test]
+fn legacy_package_rejects_unknown_strategy_before_native_or_evidence_creation() {
+    let root = CliWitnessRoot::new();
+    let evidence = root.empty_working_directory.join("unknown.evidence");
+    let mut command = root.command("transcribe", root.valid_package());
+    command.args(["--decoding", "custom"]);
+    command.arg("--evidence").arg(&evidence);
+    assert_exact_failure(
+        run(command),
+        "legacy packages require built-in decoding",
+        "legacy strategy refusal",
+    );
+    assert!(!evidence.exists());
+}

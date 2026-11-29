@@ -19,8 +19,9 @@ use gigaam_transcription::{
 pub(crate) fn run(
     invocation: DialogInvocation,
     provider: &gigaam_recognition::SelectedVadProvider,
+    strategies: &gigaam_recognition::strategy::StrategyRegistry,
 ) -> Result<(), String> {
-    let mode = configuration::decoding(&invocation.runtime)?;
+    let request = configuration::decoding(&invocation.runtime)?;
     let precision = configuration::ctc_precision(invocation.ctc_precision, false)?;
     let runtime = configuration::runtime(&invocation.runtime, RequiredEncoderRoles::ctc())
         .map_err(|error| format!("runtime configuration: {error}"))?;
@@ -35,17 +36,21 @@ pub(crate) fn run(
         composition::resolve_variant(&invocation.runtime)?,
     )?;
     package.require_ctc()?;
-    package.require_mode(mode)?;
+    let strategy = package.prepare(strategies, &request)?;
     let sample_rate = composition::package_sample_rate(&package)?;
     let stream_config = invocation
         .stream_policy
         .bind(sample_rate)
         .map_err(|error| format!("dialog stream configuration: {error}"))?;
-    if mode != gigaam_recognition::DecodingMode::Greedy
-        && stream_config.endpoint_source() == gigaam_transcription::EndpointSource::Blank
-    {
-        return Err("beam decoding requires a non-blank endpoint".into());
-    }
+    strategy.admit(gigaam_recognition::strategy::OutputRequest {
+        detail: gigaam_recognition::ScoreDetail::None,
+        labels: gigaam_recognition::strategy::LabelRequest::None,
+        silence: if stream_config.endpoint_source() == gigaam_transcription::EndpointSource::Blank {
+            Some(gigaam_recognition::SilenceCapability::LegacyBlank)
+        } else {
+            None
+        },
+    })?;
     let setup = OfflineDialogSetup::new(OfflineDialogSetupInput {
         channel_policy: invocation.channel_policy,
         stream_config: stream_config.clone(),
@@ -64,7 +69,10 @@ pub(crate) fn run(
         &package,
         (&runtime, &native),
         frontend,
-        composition::CtcSelection { precision, mode },
+        composition::CtcSelection {
+            precision,
+            strategy: &strategy,
+        },
         provider,
     );
     let result = transcribe_offline_dialog(setup, &mut factory, audio.channels())

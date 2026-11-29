@@ -30,7 +30,7 @@ enum Priority {
 }
 
 struct Job {
-    detail: crate::contracts::ScoreDetail,
+    output: crate::strategy::OutputRequest,
     features: FeatureMatrix,
     control: ExecutionControl,
     events: Sender<JobEvent>,
@@ -87,6 +87,7 @@ pub struct ExecutionScheduler {
     shared: Arc<(Mutex<Queue>, Condvar)>,
     frame_rate: FrameRate,
     silence_capability: crate::SilenceCapability,
+    strategy: Option<crate::strategy::StrategyDescriptor>,
     pending: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
@@ -96,6 +97,7 @@ impl ExecutionScheduler {
     pub fn spawn<D: WindowDecoder + Send + 'static>(mut decoder: D) -> Self {
         let frame_rate = decoder.frame_rate();
         let silence_capability = decoder.silence_capability();
+        let strategy = decoder.strategy_descriptor().cloned();
         let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let scheduler_shared = Arc::clone(&shared);
         let pending = Arc::new(AtomicU64::new(0));
@@ -138,7 +140,7 @@ impl ExecutionScheduler {
                 send_event(job.events.clone(), JobEvent::Started);
 
                 match catch_unwind(AssertUnwindSafe(|| {
-                    decoder.decode_in_context(job.features.view(), job.detail, &job.control)
+                    decoder.decode_with_output(job.features.view(), job.output, &job.control)
                 })) {
                     Ok(result) => {
                         if job.control.cancellation_won() {
@@ -167,9 +169,15 @@ impl ExecutionScheduler {
             shared,
             frame_rate,
             silence_capability,
+            strategy,
             pending,
             handle: Some(handle),
         }
+    }
+
+    /// Returns the selected capabilities without dispatching work to the decoder.
+    pub fn strategy_descriptor(&self) -> Option<&crate::strategy::StrategyDescriptor> {
+        self.strategy.as_ref()
     }
 
     /// Produces a file-window decoder bound to `control`.
@@ -354,13 +362,29 @@ impl WindowDecoder for ScheduledRecognizer {
         detail: crate::contracts::ScoreDetail,
         control: &ExecutionControl,
     ) -> Result<Decoded, String> {
+        self.decode_with_output(
+            features,
+            crate::strategy::OutputRequest {
+                detail,
+                ..crate::strategy::OutputRequest::plain()
+            },
+            control,
+        )
+    }
+
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: crate::strategy::OutputRequest,
+        control: &ExecutionControl,
+    ) -> Result<Decoded, String> {
         if !self.control.shares_identity(control) {
             return Err("execution control does not match scheduled request".into());
         }
         self.control.enqueue()?;
         let (events_tx, events_rx): (Sender<JobEvent>, Receiver<JobEvent>) = mpsc::channel();
         self.enqueue(Job {
-            detail,
+            output,
             // Queued work outlives the caller's feature borrow, so the scheduler is the one
             // execution boundary that materializes an owned validated matrix.
             features: features.to_owned(),

@@ -8,7 +8,7 @@ mod evidence;
 pub(crate) mod stream;
 
 pub(crate) use evidence::{
-    EvidenceAudioHeader, EvidenceModelHeader, EvidenceWriter, evidence_token,
+    EvidenceAudioHeader, EvidenceDecoding, EvidenceModelHeader, EvidenceWriter, evidence_token,
 };
 
 use crate::configuration::TraceMode;

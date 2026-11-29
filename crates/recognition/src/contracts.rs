@@ -474,11 +474,26 @@ pub enum SilenceCapability {
 
 /// Decodes one validated feature window into a coherent recognition result.
 pub trait WindowDecoder {
+    /// The immutable selection of a decoder using a registered strategy.
+    fn strategy_descriptor(&self) -> Option<&crate::strategy::StrategyDescriptor> {
+        None
+    }
+
     fn silence_capability(&self) -> SilenceCapability;
 
     fn frame_rate(&self) -> FrameRate;
 
     fn decode(&mut self, features: FeatureMatrixView<'_>) -> Result<Decoded, String>;
+
+    /// Runs one window with the output required by its consumer.
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: crate::strategy::OutputRequest,
+        control: &crate::ExecutionControl,
+    ) -> Result<Decoded, String> {
+        self.decode_in_context(features, output.detail, control)
+    }
 
     fn decode_in_context(
         &mut self,
@@ -508,6 +523,10 @@ pub trait WindowDecoder {
 
 /// Dynamically dispatched decoder used by the current CLI composition.
 impl WindowDecoder for Box<dyn WindowDecoder> {
+    fn strategy_descriptor(&self) -> Option<&crate::strategy::StrategyDescriptor> {
+        (**self).strategy_descriptor()
+    }
+
     fn silence_capability(&self) -> SilenceCapability {
         (**self).silence_capability()
     }
@@ -518,6 +537,15 @@ impl WindowDecoder for Box<dyn WindowDecoder> {
 
     fn decode(&mut self, features: FeatureMatrixView<'_>) -> Result<Decoded, String> {
         (**self).decode(features)
+    }
+
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: crate::strategy::OutputRequest,
+        control: &crate::ExecutionControl,
+    ) -> Result<Decoded, String> {
+        (**self).decode_with_output(features, output, control)
     }
 
     fn decode_with_detail(

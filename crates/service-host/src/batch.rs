@@ -216,7 +216,25 @@ impl StoredBatchOutput {
     }
 }
 
+fn admit_strategy_scores(
+    scheduler: &gigaam_recognition::ExecutionScheduler,
+    scored: bool,
+) -> Result<(), String> {
+    if scored && let Some(descriptor) = scheduler.strategy_descriptor() {
+        descriptor.admit(gigaam_recognition::strategy::OutputRequest {
+            detail: gigaam_recognition::ScoreDetail::TokenLogProbabilities,
+            ..gigaam_recognition::strategy::OutputRequest::plain()
+        })?;
+    }
+    Ok(())
+}
+
 impl BatchService {
+    /// Check the selected strategy before executing work requiring token scores.
+    pub fn admit_scores(&self, scored: bool) -> Result<(), String> {
+        admit_strategy_scores(&self.context.capabilities.scheduler, scored)
+    }
+
     pub fn start_upload(&self, reader: &UploadReservation) -> std::io::Result<BatchUpload> {
         self.scratch
             .create()
@@ -769,6 +787,7 @@ fn run_batch<D: SpeechProbabilityDetector>(
         ));
     }
     let scheduler = &context.capabilities.scheduler;
+    admit_strategy_scores(scheduler, scored).map_err(TranscribeError::UnsupportedCapability)?;
     if vad.is_some() || scored {
         if context
             .capabilities

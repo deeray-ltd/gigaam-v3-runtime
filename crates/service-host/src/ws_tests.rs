@@ -422,11 +422,21 @@ mod tests {
         metrics: Arc<Metrics>,
         telemetry: TelemetryProducer,
     ) -> Result<WsState, String> {
+        refusal_path_state_with_decoder(fixture, admission, metrics, telemetry, RefusalPathDecoder)
+    }
+
+    fn refusal_path_state_with_decoder(
+        fixture: &crate::tests::AssemblyFixture,
+        admission: Arc<AdmissionState>,
+        metrics: Arc<Metrics>,
+        telemetry: TelemetryProducer,
+        decoder: impl WindowDecoder + Send + 'static,
+    ) -> Result<WsState, String> {
         let capabilities = ServiceCapabilities::new(ServiceCapabilitiesParameters {
             native_runtime: None,
             pack: Arc::clone(&fixture.pack),
             frontend: Arc::clone(&fixture.frontend),
-            scheduler: Arc::new(ExecutionScheduler::spawn(RefusalPathDecoder)),
+            scheduler: Arc::new(ExecutionScheduler::spawn(decoder)),
             provider: Device::Cpu,
             intra_threads: None,
         })?;
@@ -988,6 +998,56 @@ mod tests {
         assert_eq!(pre_upgrade_snapshot.delivered, 0);
         assert_eq!(pre_upgrade_snapshot.queue_full, 0);
         assert_eq!(pre_upgrade_snapshot.sink_closed, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registry_beam_refuses_blank_before_websocket_upgrade() -> Result<(), String> {
+        use gigaam_recognition::strategy::{DecodingRequest, StrategyDescriptor, StrategyRegistry};
+        struct BeamDescriptorDecoder(StrategyDescriptor);
+        impl WindowDecoder for BeamDescriptorDecoder {
+            fn strategy_descriptor(&self) -> Option<&StrategyDescriptor> {
+                Some(&self.0)
+            }
+            // The descriptor must win even if the legacy decoder method says blank is supported.
+            fn silence_capability(&self) -> gigaam_recognition::SilenceCapability {
+                gigaam_recognition::SilenceCapability::LegacyBlank
+            }
+            fn frame_rate(&self) -> FrameRate {
+                FrameRate::new(25.0).unwrap()
+            }
+            fn decode(&mut self, _: FeatureMatrixView<'_>) -> Result<Decoded, String> {
+                Err("refused request must not decode".into())
+            }
+        }
+        let fixture = crate::tests::assembly_fixture()?;
+        let request = DecodingRequest::resolve(Some("beam"), None, Some("4"), None, &[])?;
+        let selected = StrategyRegistry::with_builtins().prepare(&fixture.pack, &request)?;
+        let settings = ServiceAdmission::new(1, 1, Duration::from_secs(1))?;
+        let telemetry = test_support::prepare(1, 1)?;
+        let admission = Arc::new(AdmissionState::new(&settings)?);
+        let state = refusal_path_state_with_decoder(
+            &fixture,
+            Arc::clone(&admission),
+            telemetry.metrics_arc(),
+            telemetry.producer(),
+            BeamDescriptorDecoder(selected.descriptor().clone()),
+        )?;
+        let query = StreamQuery::parse(Some("rate=16000&endpoint=blank"), defaults())?;
+        let result = state.live.validate(gigaam_service_host::live::StreamInput {
+            rate: query.rate,
+            format: state.live.audio_decoder(None)?,
+            channels: query.channels,
+            emission: query.emit.stream_emission_mode(),
+            config: query.config,
+            turn_gap: query.turn_gap,
+            backchannel_max_sec: query.backchannel_max_sec,
+            dedup: query.dedup,
+        });
+        assert!(
+            matches!(result, Err(ref error) if error == "selected decoder does not support blank stream endpointing")
+        );
+        assert_eq!(admission.available_ws(), 1);
         Ok(())
     }
 

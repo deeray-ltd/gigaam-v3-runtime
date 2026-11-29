@@ -47,6 +47,7 @@ struct CliOptions {
     variant: Option<String>,
     decoding: Option<String>,
     beam_width: Option<String>,
+    decoding_params: Vec<String>,
     port: Option<u16>,
     provider: Option<String>,
     ort_dylib: Option<PathBuf>,
@@ -61,7 +62,7 @@ struct CliOptions {
 pub(crate) struct Startup {
     pub(crate) model: PathBuf,
     pub(crate) variant: VariantId,
-    pub(crate) decoding: gigaam_recognition::DecodingMode,
+    pub(crate) decoding: gigaam_recognition::strategy::DecodingRequest,
     pub(crate) port: u16,
     pub(crate) plan: ProviderPlan,
     pub(crate) ort_dylib: PathBuf,
@@ -148,11 +149,12 @@ impl Startup {
         environment: StartupEnvironment<'_>,
     ) -> Result<Self, String> {
         let cli = parse_cli(args)?;
-        let decoding = gigaam_recognition::DecodingMode::resolve(
+        let decoding = gigaam_recognition::strategy::DecodingRequest::resolve(
             cli.decoding.as_deref(),
             environment.decoding,
             cli.beam_width.as_deref(),
             environment.beam_width,
+            &cli.decoding_params,
         )?;
         let cli_variant = cli
             .variant
@@ -345,6 +347,11 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 next_value(args, &mut position, "--decoding")?,
                 "--decoding",
             )?,
+            "--decoding-param" => {
+                options
+                    .decoding_params
+                    .push(next_value(args, &mut position, "--decoding-param")?)
+            }
             "--beam-width" => set_once(
                 &mut options.beam_width,
                 next_value(args, &mut position, "--beam-width")?,
@@ -839,40 +846,35 @@ mod tests {
     }
 
     #[test]
-    fn beam_mode_requires_consistent_explicit_width() {
-        let args = arguments(&["--ep", "cpu", "--ort-dylib", "/runtime/libonnxruntime.so"]);
-        for variant in ["v3_ctc", "v3_rnnt"] {
-            let env = StartupEnvironment {
-                variant: Some(variant),
-                decoding: Some("beam"),
-                beam_width: Some("4"),
-                ..StartupEnvironment::default()
-            };
-            assert!(matches!(
-                Startup::parse(&args, env).expect("valid beam").decoding,
-                gigaam_recognition::DecodingMode::Beam { .. }
-            ));
-            assert!(
-                Startup::parse(
-                    &args,
-                    StartupEnvironment {
-                        beam_width: None,
-                        ..env
-                    }
-                )
-                .is_err()
-            );
-            assert!(
-                Startup::parse(
-                    &args,
-                    StartupEnvironment {
-                        decoding: Some("greedy"),
-                        ..env
-                    }
-                )
-                .is_err()
-            );
-        }
+    fn decoding_parameters_are_repeatable_and_reject_duplicate_keys() {
+        let args = arguments(&[
+            "--ep",
+            "cpu",
+            "--ort-dylib",
+            "/runtime/libonnxruntime.so",
+            "--decoding",
+            "custom",
+            "--decoding-param",
+            "first=1",
+            "--decoding-param",
+            "second=2",
+        ]);
+        let env = StartupEnvironment {
+            variant: Some("v3_ctc"),
+            ..StartupEnvironment::default()
+        };
+        assert!(Startup::parse(&args, env).is_ok());
+        let duplicate = arguments(&[
+            "--ep",
+            "cpu",
+            "--ort-dylib",
+            "/runtime/libonnxruntime.so",
+            "--decoding-param",
+            "first=1",
+            "--decoding-param",
+            "first=2",
+        ]);
+        assert!(Startup::parse(&duplicate, env).is_err());
     }
 
     #[test]

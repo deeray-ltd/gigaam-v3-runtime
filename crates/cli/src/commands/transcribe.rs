@@ -31,9 +31,10 @@ use std::time::Instant;
 pub(crate) fn run(
     invocation: TranscribeInvocation,
     provider: &gigaam_recognition::SelectedVadProvider,
+    strategies: &gigaam_recognition::strategy::StrategyRegistry,
 ) -> Result<(), String> {
     let variant = composition::resolve_variant(&invocation.runtime)?;
-    let mode = configuration::decoding(&invocation.runtime)?;
+    let request = configuration::decoding(&invocation.runtime)?;
     let decoder = selected_decoder(
         variant,
         invocation.decoder,
@@ -63,8 +64,14 @@ pub(crate) fn run(
     };
     let evidence_path = configuration::evidence_path(invocation.evidence.clone())?;
     if evidence_path.is_some()
-        && mode != gigaam_recognition::DecodingMode::Greedy
-        && invocation.evidence_version != EvidenceVersion::V3
+        && matches!(
+            request.legacy_mode(),
+            Ok(gigaam_recognition::DecodingMode::Beam { .. })
+        )
+        && matches!(
+            invocation.evidence_version,
+            EvidenceVersion::V1 | EvidenceVersion::V2
+        )
     {
         return Err("beam evidence requires version 3".into());
     }
@@ -90,7 +97,14 @@ pub(crate) fn run(
     let mut observations = projection::observations(trace_mode);
 
     let package = composition::open_package(&invocation.model, variant)?;
-    package.require_mode(mode)?;
+    let strategy = package.prepare(strategies, &request)?;
+    strategy.admit(evidence_output_request(
+        evidence_path.is_some(),
+        invocation.evidence_version,
+    ))?;
+    if evidence_path.is_some() {
+        EvidenceWriter::preflight(invocation.evidence_version, evidence_decoding(&strategy))?;
+    }
     let sample_rate = composition::package_sample_rate(&package)?;
     if vad_policy.is_some() && sample_rate.as_usize()? != VAD_SR {
         return Err(format!(
@@ -127,7 +141,7 @@ pub(crate) fn run(
                 &native,
                 composition::CtcSelection {
                     precision: ctc_precision.expect("CTC branch resolves CTC precision"),
-                    mode,
+                    strategy: &strategy,
                 },
             )
             .map_err(|error| format!("decoder: {error}"))?;
@@ -146,7 +160,7 @@ pub(crate) fn run(
                 composition::RnntSelection {
                     precision: invocation.precision,
                     heads: rnnt_precision,
-                    mode,
+                    strategy: &strategy,
                 },
             )
             .map_err(|error| format!("RNNT decoder: {error}"))?;
@@ -166,7 +180,7 @@ pub(crate) fn run(
             &invocation.model,
             &package,
             invocation.evidence_version,
-            mode,
+            &strategy,
         )?)),
         None => None,
     };
@@ -318,7 +332,7 @@ fn open_evidence_writer(
     model_path: &Path,
     package: &Package,
     version: EvidenceVersion,
-    mode: gigaam_recognition::DecodingMode,
+    strategy: &composition::Selection,
 ) -> Result<EvidenceWriter, String> {
     let model_id = evidence_token(model_path, "model")?;
     let frame_rate = FrameRate::new(f64_to_f32(package.frontend().frames_per_second()))
@@ -346,8 +360,35 @@ fn open_evidence_writer(
             subsampling,
         },
         version,
-        mode,
+        evidence_decoding(strategy),
     )
+}
+
+fn evidence_output_request(
+    enabled: bool,
+    version: EvidenceVersion,
+) -> gigaam_recognition::strategy::OutputRequest {
+    use gigaam_recognition::strategy::{LabelRequest, OutputRequest};
+    OutputRequest {
+        detail: gigaam_recognition::ScoreDetail::None,
+        labels: if !enabled {
+            LabelRequest::None
+        } else if matches!(version, EvidenceVersion::V3 | EvidenceVersion::V4) {
+            LabelRequest::Any
+        } else {
+            LabelRequest::Kind(gigaam_recognition::FrameLabelKind::GreedyArgmax)
+        },
+        silence: None,
+    }
+}
+
+fn evidence_decoding(strategy: &composition::Selection) -> crate::projection::EvidenceDecoding<'_> {
+    match strategy {
+        composition::Selection::Legacy(mode) => crate::projection::EvidenceDecoding::Builtin(*mode),
+        composition::Selection::Registered(prepared) => {
+            crate::projection::EvidenceDecoding::Registered(prepared.descriptor())
+        }
+    }
 }
 
 /// Maps every independent CLI output choice to the shared batch channel-selection policy.
@@ -362,6 +403,28 @@ fn batch_channel_policy(output: TranscribeOutput) -> BatchChannelPolicy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evidence_admission_requests_labels_without_token_scores() {
+        use gigaam_recognition::strategy::LabelRequest;
+        use gigaam_recognition::{FrameLabelKind, ScoreDetail};
+        for (version, labels) in [
+            (
+                super::EvidenceVersion::V1,
+                LabelRequest::Kind(FrameLabelKind::GreedyArgmax),
+            ),
+            (
+                super::EvidenceVersion::V2,
+                LabelRequest::Kind(FrameLabelKind::GreedyArgmax),
+            ),
+            (super::EvidenceVersion::V3, LabelRequest::Any),
+            (super::EvidenceVersion::V4, LabelRequest::Any),
+        ] {
+            let output = super::evidence_output_request(true, version);
+            assert_eq!(output.detail, ScoreDetail::None);
+            assert_eq!(output.labels, labels);
+        }
+    }
+
     #[test]
     fn variant_selects_family_and_validates_assertions() {
         use super::{DecoderAssertions, DecoderChoice, selected_decoder};

@@ -244,9 +244,21 @@ impl<D: WindowDecoder> BatchTranscriber<D> {
         } else {
             gigaam_recognition::ScoreDetail::None
         };
+        let output = if self.observations.evidence_enabled() {
+            gigaam_recognition::strategy::OutputRequest {
+                detail,
+                labels: gigaam_recognition::strategy::LabelRequest::Any,
+                silence: Some(self.decoder.silence_capability()),
+            }
+        } else {
+            gigaam_recognition::strategy::OutputRequest {
+                detail,
+                ..gigaam_recognition::strategy::OutputRequest::plain()
+            }
+        };
         let decoded = self
             .decoder
-            .decode_in_context(features.view(), detail, &self.control)?;
+            .decode_with_output(features.view(), output, &self.control)?;
         checkpoint(&self.control)?;
         let total_seconds = started.elapsed().as_secs_f64();
         let encoder_seconds = decoded.encoder_seconds();

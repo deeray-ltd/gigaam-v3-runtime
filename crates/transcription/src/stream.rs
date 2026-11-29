@@ -372,9 +372,13 @@ impl<D: WindowDecoder, V: SpeechProbabilityDetector> StreamSession<D, V> {
         checkpoint(&self.control)?;
         let started = Instant::now();
         let features = FeatureMatrixView::new(mel_bins, self.full_frames, &self.mel)?;
-        let decoded = self.decoder.decode_in_context(
+        let decoded = self.decoder.decode_with_output(
             features,
-            gigaam_recognition::ScoreDetail::None,
+            gigaam_recognition::strategy::OutputRequest {
+                silence: (self.config.endpoint_source() == EndpointSource::Blank)
+                    .then_some(gigaam_recognition::SilenceCapability::LegacyBlank),
+                ..gigaam_recognition::strategy::OutputRequest::plain()
+            },
             &self.control,
         )?;
         checkpoint(&self.control)?;

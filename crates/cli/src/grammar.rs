@@ -41,6 +41,7 @@ pub(crate) struct RuntimeRequest {
     pub(crate) variant: Option<String>,
     pub(crate) decoding: Option<String>,
     pub(crate) beam_width: Option<String>,
+    pub(crate) decoding_params: Vec<String>,
     pub(crate) ort_dylib: Option<PathBuf>,
 }
 
@@ -107,6 +108,7 @@ pub(crate) enum EvidenceVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 /// Validated encoder benchmark input and command choices.
@@ -317,7 +319,7 @@ impl Command {
         if option == "--variant" {
             return true;
         }
-        if option == "--decoding" || option == "--beam-width" {
+        if option == "--decoding" || option == "--beam-width" || option == "--decoding-param" {
             return matches!(self, Self::Transcribe | Self::Stream | Self::Dialog);
         }
         if option == "--ctc-precision" {
@@ -434,6 +436,7 @@ struct ParsedArguments {
     input: Option<PathBuf>,
     values: BTreeMap<String, String>,
     flags: BTreeSet<String>,
+    decoding_params: Vec<String>,
 }
 
 impl ParsedArguments {
@@ -457,6 +460,7 @@ impl ParsedArguments {
             variant: self.value("--variant").map(str::to_owned),
             decoding: self.value("--decoding").map(str::to_owned),
             beam_width: self.value("--beam-width").map(str::to_owned),
+            decoding_params: self.decoding_params.clone(),
             ort_dylib: self.value("--ort-dylib").map(PathBuf::from),
         }
     }
@@ -537,9 +541,12 @@ fn parse_options(
 
     let mut values = BTreeMap::new();
     let mut flags = BTreeSet::new();
+    let mut decoding_params = Vec::new();
     while let Some(option) = arguments.get(position) {
         if command.value_option(option) {
-            if values.contains_key(option) || flags.contains(option) {
+            if option != "--decoding-param"
+                && (values.contains_key(option) || flags.contains(option))
+            {
                 return Err(format!("{option} may be configured only once"));
             }
             let value = arguments
@@ -548,7 +555,11 @@ fn parse_options(
             if value.is_empty() || value.starts_with("--") {
                 return Err(format!("{option} requires a non-empty value"));
             }
-            values.insert(option.clone(), value.clone());
+            if option == "--decoding-param" {
+                decoding_params.push(value.clone());
+            } else {
+                values.insert(option.clone(), value.clone());
+            }
             position += 2;
             continue;
         }
@@ -568,6 +579,7 @@ fn parse_options(
         input,
         values,
         flags,
+        decoding_params,
     })
 }
 
@@ -622,7 +634,8 @@ fn transcribe(parsed: ParsedArguments) -> Result<Invocation, String> {
         Some("1") => EvidenceVersion::V1,
         Some("2") => EvidenceVersion::V2,
         Some("3") => EvidenceVersion::V3,
-        Some(_) => return Err("--evidence-version must be 1, 2 or 3".into()),
+        Some("4") => EvidenceVersion::V4,
+        Some(_) => return Err("--evidence-version must be 1, 2, 3 or 4".into()),
     };
     let vad = if parsed.has_flag("--vad") {
         Some(vad_policy(&parsed, VadOptionNames::BATCH)?)
@@ -996,6 +1009,30 @@ mod tests {
             Invocation::Dialog(value) => (value.stream_policy, value.applied_config),
             other => panic!("a streaming command must produce stream or dialog: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decoding_parameters_repeat_only_for_recognition_commands() {
+        for command in ["transcribe", "stream", "dialog"] {
+            let invocation = parse_text(&arguments(&[
+                command,
+                "audio.wav",
+                "--decoding-param",
+                "a=1",
+                "--decoding-param",
+                "b=2",
+            ]))
+            .unwrap();
+            let runtime = match invocation {
+                Invocation::Transcribe(v) => v.runtime,
+                Invocation::Stream(v) => v.runtime,
+                Invocation::Dialog(v) => v.runtime,
+                _ => unreachable!(),
+            };
+            assert_eq!(runtime.decoding_params, ["a=1", "b=2"]);
+        }
+        assert!(parse_text(&arguments(&["bench", "--decoding-param", "a=1"])).is_err());
+        assert!(parse_text(&arguments(&["vad", "audio.wav", "--decoding-param", "a=1"])).is_err());
     }
 
     #[test]
@@ -1433,6 +1470,7 @@ mod tests {
             (vec!["--evidence-version", "1"], super::EvidenceVersion::V1),
             (vec!["--evidence-version", "2"], super::EvidenceVersion::V2),
             (vec!["--evidence-version", "3"], super::EvidenceVersion::V3),
+            (vec!["--evidence-version", "4"], super::EvidenceVersion::V4),
         ] {
             let mut values = vec!["transcribe", "audio.wav", "--evidence", "out.txt"];
             values.extend(suffix);
@@ -1449,7 +1487,7 @@ mod tests {
                 "--evidence",
                 "out.txt",
                 "--evidence-version",
-                "4",
+                "5",
             ],
         ] {
             assert!(parse_text(&arguments(&values)).is_err());

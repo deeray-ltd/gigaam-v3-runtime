@@ -106,7 +106,6 @@ fn open_model(
             if pack.variant() != startup.variant {
                 return Err("selected variant does not match model package".into());
             }
-            gigaam_recognition::validate_variant_mode(&pack, startup.decoding)?;
             Ok(pack)
         },
         |configuration, pack| {
@@ -181,6 +180,7 @@ fn with_runtime_owner<T, R>(
 pub(super) fn run_process(
     registry: gigaam_recognition::VadRegistry,
     apis: &crate::api::ApiRegistry,
+    strategies: gigaam_recognition::strategy::StrategyRegistry,
     assemble: impl FnOnce(
         ServiceApplicationParameters,
         Arc<Metrics>,
@@ -188,7 +188,7 @@ pub(super) fn run_process(
         &dyn crate::api::ApiAdapter,
     ) -> Result<(Router, Arc<AdmissionState>), String>,
 ) {
-    if let Err(error) = run_scoped(registry, apis, assemble) {
+    if let Err(error) = run_scoped(registry, apis, strategies, assemble) {
         fatal(&error);
     }
 }
@@ -196,6 +196,7 @@ pub(super) fn run_process(
 fn run_scoped(
     registry: gigaam_recognition::VadRegistry,
     apis: &crate::api::ApiRegistry,
+    strategies: gigaam_recognition::strategy::StrategyRegistry,
     assemble: impl FnOnce(
         ServiceApplicationParameters,
         Arc<Metrics>,
@@ -210,6 +211,7 @@ fn run_scoped(
             let (startup, limits, pack) = open_model(configuration)?;
             Ok((startup, limits, pack, api))
         })?;
+    let selection = strategies.prepare(&pack, &startup.decoding)?;
     let sample_rate_config = pack.frontend().sample_rate();
     let sample_rate = model_sample_rate(sample_rate_config)?;
     let window_seconds = WINDOW_DURATION.as_secs_f32();
@@ -272,29 +274,33 @@ fn run_scoped(
                 ),
             },
         };
-        let decoder = DirectRecognizer::variant_with_mode(
+        let decoder = DirectRecognizer::variant_with_strategy(
             &pack,
             native,
             &startup.plan,
-            gigaam_recognition::VariantDecodeSelection {
-                precision: gigaam_recognition::VariantPrecision {
-                    encoder: precision,
-                    rnnt_heads_fp16: full_heads,
-                },
-                mode: startup.decoding,
+            gigaam_recognition::VariantPrecision {
+                encoder: precision,
+                rnnt_heads_fp16: full_heads,
             },
+            &selection,
         )
         .map_err(|error| format!("selected decoder: {error}"))?;
         emit_ctc_construction_notice(&decoder);
         emit_unverified_cuda_assignment(&startup.plan, role, decoder.assignment_evidence());
         let mask_capability = decoder.silence_capability();
-        match startup.decoding {
-            gigaam_recognition::DecodingMode::Greedy => {
+        eprintln!(
+            "# decoding strategy {} parameters {:?}",
+            selection.descriptor().id(),
+            selection.descriptor().parameters()
+        );
+        match selection.descriptor().legacy_mode() {
+            Some(gigaam_recognition::DecodingMode::Greedy) => {
                 eprintln!("# decoding greedy; mask {mask_capability:?}")
             }
-            gigaam_recognition::DecodingMode::Beam { width } => {
+            Some(gigaam_recognition::DecodingMode::Beam { width }) => {
                 eprintln!("# decoding beam width {width}; mask {mask_capability:?}")
             }
+            None => {}
         }
         if let gigaam_model_package::VariantArtifacts::Rnnt(definition) = pack.artifacts() {
             eprintln!(
