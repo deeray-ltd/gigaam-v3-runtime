@@ -49,6 +49,7 @@ pub struct InspectState {
 
 pub struct LogicalStream {
     mapper: Box<dyn Mapper>,
+    discard_metadata: bool,
     packets: VecDeque<Packet>,
     part_buf: Vec<u8>,
     part_len: usize,
@@ -60,9 +61,10 @@ pub struct LogicalStream {
 impl LogicalStream {
     const MAX_PACKET_LEN: usize = 16 * 1024 * 1024;
 
-    pub fn new(mapper: Box<dyn Mapper>) -> Self {
+    pub fn new(mapper: Box<dyn Mapper>, discard_metadata: bool) -> Self {
         LogicalStream {
             mapper,
+            discard_metadata,
             packets: Default::default(),
             part_buf: Default::default(),
             part_len: 0,
@@ -78,6 +80,14 @@ impl LogicalStream {
         self.prev_page_info = None;
         self.packets.clear();
         self.mapper.reset();
+    }
+
+    pub fn set_decoder_config(&mut self, config: Box<[u8]>) {
+        self.mapper.set_decoder_config(config);
+    }
+
+    pub fn freeze_decoder_config(&mut self) {
+        self.mapper.freeze_decoder_config();
     }
 
     /// Returns true if the stream is ready.
@@ -107,6 +117,23 @@ impl LogicalStream {
 
     /// Read a page. Specifying whether this is the initial bitstream page.
     pub fn read_page_init(&mut self, page: &Page<'_>, is_init_page: bool) -> Result<Vec<SideData>> {
+        self.read_page_with_setup(page, is_init_page, None)
+    }
+
+    pub fn read_page_collect_setup(
+        &mut self,
+        page: &Page<'_>,
+        setup_packets: &mut VecDeque<Box<[u8]>>,
+    ) -> Result<Vec<SideData>> {
+        self.read_page_with_setup(page, true, Some(setup_packets))
+    }
+
+    fn read_page_with_setup(
+        &mut self,
+        page: &Page<'_>,
+        is_init_page: bool,
+        mut setup_packets: Option<&mut VecDeque<Box<[u8]>>>,
+    ) -> Result<Vec<SideData>> {
         // Side data vector. This will not allocate unless data is pushed to it (normal case).
         let mut side_data = Vec::new();
 
@@ -189,7 +216,16 @@ impl LogicalStream {
 
                     self.packets.push_back(packet);
                 }
-                Ok(MapResult::SideData { data }) => side_data.push(data),
+                Ok(MapResult::Setup) => {
+                    if let Some(packets) = setup_packets.as_mut() {
+                        packets.push_back(data);
+                    }
+                }
+                Ok(MapResult::SideData { data }) => {
+                    if !self.discard_metadata {
+                        side_data.push(data);
+                    }
+                }
                 Err(e) => {
                     warn!("mapping packet failed ({e}), skipping")
                 }

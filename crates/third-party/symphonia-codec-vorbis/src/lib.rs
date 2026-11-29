@@ -108,6 +108,11 @@ pub fn vorbis_setup_prefix_len<R: ReadBytes>(identification: &[u8], setup: &mut 
 }
 
 impl VorbisDecoder {
+    /// Find the bytes needed to initialize the same decoder from a streamed setup header.
+    pub fn setup_prefix_len(identification: &[u8], mut setup: &mut dyn ReadBytes) -> Result<u64> {
+        vorbis_setup_prefix_len(identification, &mut setup)
+    }
+
     pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         // This decoder only supports Vorbis.
         if params.codec != CODEC_ID_VORBIS {

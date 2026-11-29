@@ -24,6 +24,7 @@ use super::logical::LogicalStream;
 use super::mappings;
 use super::page::*;
 use super::physical;
+use super::replay;
 
 const OGG_FORMAT_INFO: FormatInfo =
     FormatInfo { format: FORMAT_ID_OGG, short_name: "ogg", long_name: "Ogg" };
@@ -38,6 +39,10 @@ pub struct OggReader<'s> {
     chapters: Option<ChapterGroup>,
     metadata: MetadataLog,
     skip_flac_metadata: bool,
+    batch_replay: bool,
+    setup_prefix: Option<fn(&[u8], &mut dyn ReadBytes) -> Result<u64>>,
+    batch_tail_error: Option<replay::DeferredError>,
+    batch_unselected_incomplete: bool,
     /// The page reader.
     pages: PageReader,
     /// `LogicalStream` for each serial.
@@ -50,22 +55,35 @@ pub struct OggReader<'s> {
 
 impl<'s> OggReader<'s> {
     pub fn try_new(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
-        Self::try_new_with_flac_metadata(mss, opts, false)
+        Self::try_new_with_flac_metadata(mss, opts, false, None)
     }
 
     /// Opens an Ogg input for batch audio without decoding optional Ogg-FLAC metadata.
     pub fn try_new_batch(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
-        Self::try_new_with_flac_metadata(mss, opts, true)
+        Self::try_new_with_flac_metadata(mss, opts, true, None)
+    }
+
+    /// Opens sequential batch audio with bounded replay of seekable input and Vorbis setup data.
+    /// The replay reader does not support subsequent format-level seeking.
+    pub fn try_new_batch_with_setup(
+        mss: MediaSourceStream<'s>,
+        opts: FormatOptions,
+        setup_prefix: fn(&[u8], &mut dyn ReadBytes) -> Result<u64>,
+    ) -> Result<Self> {
+        Self::try_new_with_flac_metadata(mss, opts, true, Some(setup_prefix))
     }
 
     fn try_new_with_flac_metadata(
         mut mss: MediaSourceStream<'s>,
         opts: FormatOptions,
         skip_flac_metadata: bool,
+        setup_prefix: Option<fn(&[u8], &mut dyn ReadBytes) -> Result<u64>>,
     ) -> Result<Self> {
         // A seekback buffer equal to the maximum OGG page size is required for this reader.
         mss.ensure_seekback_buffer(OGG_PAGE_MAX_SIZE);
 
+        let group_start = mss.pos();
+        let batch_replay = setup_prefix.is_some() && mss.is_seekable();
         let pages = PageReader::try_new(&mut mss)?;
 
         if !pages.header().is_first_page {
@@ -79,26 +97,41 @@ impl<'s> OggReader<'s> {
             chapters: opts.external_data.chapters,
             metadata: opts.external_data.metadata.unwrap_or_default(),
             skip_flac_metadata,
+            batch_replay,
+            setup_prefix,
+            batch_tail_error: None,
+            batch_unselected_incomplete: false,
             streams: Default::default(),
             pages,
             phys_byte_range_start: 0,
             phys_byte_range_end: None,
         };
 
-        ogg.start_new_physical_stream()?;
+        if batch_replay {
+            ogg.start_new_batch_stream(group_start)?;
+        } else {
+            ogg.start_new_physical_stream()?;
+        }
 
         Ok(ogg)
     }
 
     fn read_page(&mut self) -> Result<()> {
         // Try reading pages until a page is successfully read, or an IO error.
-        loop {
+        let page_start = loop {
+            let page_start = self.reader.pos();
             match self.pages.try_next_page(&mut self.reader) {
-                Ok(_) => break,
+                Ok(_) => break page_start,
                 Err(Error::IoError(e)) => return Err(Error::from(e)),
                 Err(e) => {
                     warn!("{e}");
                 }
+            }
+        };
+
+        if self.batch_tail_error.as_ref().is_some_and(|event| event.page_end == self.reader.pos()) {
+            if let Some(event) = self.batch_tail_error.take() {
+                return Err(event.error);
             }
         }
 
@@ -106,7 +139,11 @@ impl<'s> OggReader<'s> {
 
         // If the page is marked as a first page, then try to start a new physical stream.
         if page.header.is_first_page {
-            self.start_new_physical_stream()?;
+            if self.batch_replay {
+                self.start_new_batch_stream(page_start)?;
+            } else {
+                self.start_new_physical_stream()?;
+            }
             return reset_error();
         }
 
@@ -123,7 +160,8 @@ impl<'s> OggReader<'s> {
     }
 
     fn have_all_streams_read_last_page(&self) -> bool {
-        self.streams.iter().all(|(_, stream)| stream.has_read_last_page().unwrap_or(true))
+        !self.batch_unselected_incomplete
+            && self.streams.iter().all(|(_, stream)| stream.has_read_last_page().unwrap_or(true))
     }
 
     fn peek_logical_packet(&self) -> Option<&Packet> {
@@ -317,6 +355,69 @@ impl<'s> OggReader<'s> {
         Ok(SeekedTo { track_id: serial, actual_ts, required_ts })
     }
 
+    fn start_new_batch_stream(&mut self, group_start: u64) -> Result<()> {
+        let startup = replay::find_startup(
+            &mut self.reader, &mut self.pages, group_start, self.skip_flac_metadata,
+        )?;
+        let serial = startup.selected_serial.ok_or(Error::DecodeError("ogg: no audio stream"))?;
+        let (declaration, _) = replay::next_bos_declaration(
+            &mut self.reader, &mut self.pages, group_start, serial.checked_sub(1),
+            self.skip_flac_metadata,
+        )?;
+        let declaration = declaration.ok_or(Error::DecodeError("ogg: selected serial missing"))?;
+        if declaration.serial != serial {
+            return decode_error("ogg: selected serial changed during replay");
+        }
+        let initial = LogicalStream::new(declaration.mapper, true);
+        let mut stream = replay::stream_at_cutoff(
+            &mut self.reader, &mut self.pages, startup.data_start, startup.cutoff_end,
+            serial, initial,
+        )?;
+        stream.freeze_decoder_config();
+        let vorbis_ident = stream.track().codec_params.as_ref()
+            .and_then(|params| params.audio())
+            .filter(|params| params.codec == symphonia_core::codecs::audio::well_known::CODEC_ID_VORBIS)
+            .and_then(|params| params.extra_data.as_ref())
+            .map(|data| data.to_vec());
+        if let Some(ident) = vorbis_ident {
+            let setup_prefix = self.setup_prefix.ok_or(Error::DecodeError("ogg: setup parser missing"))?;
+            let config = replay::vorbis_config(
+                &mut self.reader, &mut self.pages, group_start, &startup, serial, &ident,
+                setup_prefix,
+            )?;
+            stream.set_decoder_config(config);
+        }
+        replay::probe_start(
+            &mut self.reader, &mut self.pages, group_start, startup.cutoff_start,
+            startup.cutoff_end, serial, &mut stream,
+        )?;
+        let byte_range_end = match self.reader.byte_len() {
+            Some(total_len) => replay::probe_end(
+                &mut self.reader, &mut self.pages, group_start, startup.cutoff_start,
+                total_len, startup.serial_count, serial, &mut stream,
+            )?,
+            None => None,
+        };
+        let tail = replay::unselected_tail(
+            &mut self.reader, &mut self.pages, group_start, &startup, serial,
+            self.skip_flac_metadata,
+        )?;
+        self.reader.seek(SeekFrom::Start(startup.cutoff_start))?;
+        self.pages.next_page(&mut self.reader)?;
+
+        let track = stream.track().clone();
+        self.tracks.clear();
+        self.tracks.push(track);
+        self.media_info = MediaInfo::from_tracks(&self.tracks);
+        self.streams.clear();
+        self.streams.insert(serial, stream);
+        self.phys_byte_range_start = startup.cutoff_start;
+        self.phys_byte_range_end = byte_range_end;
+        self.batch_tail_error = tail.error;
+        self.batch_unselected_incomplete = tail.incomplete;
+        Ok(())
+    }
+
     fn start_new_physical_stream(&mut self) -> Result<()> {
         // The new mapper set.
         let mut streams = BTreeMap::<u32, LogicalStream>::new();
@@ -348,7 +449,7 @@ impl<'s> OggReader<'s> {
             if let Some(pkt) = self.pages.first_packet() {
                 // If a stream mapper has been detected, create a logical stream with it.
                 if let Some(mapper) =
-                    mappings::detect(header.serial, pkt, self.skip_flac_metadata)?
+                    mappings::detect(header.serial, pkt, self.skip_flac_metadata, self.batch_replay)?
                 {
                     info!(
                         "selected {} mapper for stream with serial={:#x}",
@@ -356,7 +457,7 @@ impl<'s> OggReader<'s> {
                         header.serial
                     );
 
-                    streams.insert(header.serial, LogicalStream::new(mapper));
+                    streams.insert(header.serial, LogicalStream::new(mapper, false));
                 }
             }
 
@@ -507,6 +608,9 @@ impl FormatReader for OggReader<'_> {
     }
 
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
+        if self.batch_replay {
+            return seek_error(SeekErrorKind::Unseekable);
+        }
         // Get the timestamp of the desired audio frame.
         let (required_ts, serial) = match to {
             // Frame timestamp given.
