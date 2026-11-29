@@ -17,7 +17,11 @@ fn main() {
     let result = grammar::parse(std::env::args_os().skip(1))
         .map_err(projection::CliFailure::from)
         .and_then(|invocation| {
-            commands::dispatch(invocation, &gigaam_recognition::VadRegistry::with_silero())
+            commands::dispatch(
+                invocation,
+                &gigaam_recognition::VadRegistry::with_silero(),
+                &gigaam_recognition::strategy::StrategyRegistry::with_builtins(),
+            )
         });
     projection::terminal(result);
 }

@@ -9,7 +9,7 @@
 
 //! ONNX Runtime RNN-T prediction and joint adapters with the current greedy decoder contract.
 
-use crate::contracts::{Decoded, Encoder, FrameRate, WindowDecoder};
+use crate::contracts::{Decoded, DecodingMode, Encoder, FrameRate, WindowDecoder};
 use crate::ctc;
 use crate::native_output::{
     ExpectedCardinality, NativeOutputRole, validate_f16_output, validate_f32_output,
@@ -19,6 +19,7 @@ use crate::ort_encoder::{EncodedRnntWindow, OrtEncoder};
 use crate::provider::{Device, ProviderPlan};
 use crate::rnnt::{self, RnntFrameSource, RnntTransition};
 use crate::rnnt_beam::{self, RnntBeamFrameValue, RnntBeamOptions, RnntBeamTransition};
+use crate::strategy::{self, PredictionState};
 use gigaam_audio::FeatureMatrixView;
 use gigaam_model_package::{
     EncoderPrecision, ModelPackage, RnntAssets, VariantArtifacts, VariantPackage,
@@ -28,12 +29,6 @@ use ort::session::Session;
 use ort::value::Tensor;
 use std::path::Path;
 use std::time::Instant;
-
-struct PredictionState<T> {
-    decoder: Vec<T>,
-    hidden: Vec<T>,
-    cell: Vec<T>,
-}
 
 struct OrtFrameSource<'a, T> {
     values: &'a [T],
@@ -426,7 +421,7 @@ pub(crate) struct RnntDecoder {
     encoder_dimension: usize,
     max_symbols_per_step: usize,
     frame_rate: FrameRate,
-    beam_width: Option<usize>,
+    strategy: Option<strategy::BoundStrategy>,
 }
 
 struct RnntParts {
@@ -687,41 +682,13 @@ impl RnntDecoder {
             encoder_dimension,
             max_symbols_per_step,
             frame_rate,
-            beam_width: None,
+            strategy: None,
         })
     }
 
-    pub(crate) fn from_variant_beam(
-        pack: &VariantPackage,
-        context: (&crate::NativeRuntime, &ProviderPlan),
-        selection: crate::RnntBeamSelection,
-    ) -> Result<Self, String> {
-        let width = selection.width;
-        let precision = selection.precision.encoder;
-        let full_fp16 = selection.precision.rnnt_heads_fp16;
-        if width == 0 {
-            return Err("RNN-T beam width must be positive".into());
-        }
-        let definition = match pack.artifacts() {
-            VariantArtifacts::Rnnt(definition) => definition,
-            VariantArtifacts::Ctc(_) => return Err("selected variant is not RNN-T".into()),
-        };
-        let vocabulary = pack
-            .tokenizer()
-            .blank_id()
-            .checked_add(1)
-            .ok_or("RNN-T vocabulary overflow")?;
-        width
-            .checked_mul(vocabulary)
-            .ok_or("RNN-T candidate count overflow")?;
-        definition
-            .max_symbols_per_step()
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(width))
-            .ok_or("RNN-T completed count overflow")?;
-        let mut decoder = Self::from_variant(pack, context, precision, full_fp16)?;
-        decoder.beam_width = Some(width);
-        Ok(decoder)
+    pub(crate) fn with_strategy(mut self, strategy: strategy::BoundStrategy) -> Self {
+        self.strategy = Some(strategy);
+        self
     }
 
     /// The selected encoder precision. Prediction and joint assets remain fp32 CPU assets.
@@ -782,9 +749,134 @@ where
     }
 }
 
+// Bridge the public strategy context to the existing typed search engines.
+impl<F, H> strategy::Head<F, H> for OrtRnntTransition<H>
+where
+    H: SessionFloat,
+    Self: RnntTransition<F, State = PredictionState<H>>
+        + RnntBeamTransition<F, State = PredictionState<H>>,
+{
+    fn start(&mut self, blank: usize) -> Result<PredictionState<H>, String> {
+        RnntTransition::start(self, blank)
+    }
+    fn prepare(&mut self, frame: &[F]) -> Result<(), String> {
+        RnntTransition::prepare_frame(self, frame)
+    }
+    fn select(&mut self, frame: &[F], state: &PredictionState<H>) -> Result<usize, String> {
+        RnntTransition::select(self, frame, state)
+    }
+    fn scored(&mut self, frame: &[F], state: &PredictionState<H>) -> Result<(usize, f64), String> {
+        RnntTransition::select_scored(self, frame, state)
+    }
+    fn logits(&mut self, frame: &[F], state: &PredictionState<H>) -> Result<Vec<f32>, String> {
+        RnntBeamTransition::distribution(self, frame, state)
+    }
+    fn advance(&mut self, token: usize, state: &mut PredictionState<H>) -> Result<(), String> {
+        RnntTransition::advance(self, token, state)
+    }
+    fn child(
+        &mut self,
+        token: usize,
+        state: &PredictionState<H>,
+    ) -> Result<PredictionState<H>, String> {
+        RnntBeamTransition::advance(self, token, state)
+    }
+}
+
+struct StrategyFrames<'a, F>(strategy::Rows<'a, F>);
+impl<F> RnntFrameSource<F> for StrategyFrames<'_, F> {
+    fn output_frames(&self) -> usize {
+        self.0.len()
+    }
+    fn frame(&self, index: usize) -> &[F] {
+        // The search engines only visit indices below output_frames.
+        self.0.row(index).expect("search frame index is in bounds")
+    }
+}
+struct StrategyHead<'a, F, H>(&'a mut dyn strategy::Head<F, H>);
+impl<F, H> RnntTransition<F> for StrategyHead<'_, F, H> {
+    type State = PredictionState<H>;
+    fn start(&mut self, blank: usize) -> Result<Self::State, String> {
+        self.0.start(blank)
+    }
+    fn prepare_frame(&mut self, frame: &[F]) -> Result<(), String> {
+        self.0.prepare(frame)
+    }
+    fn select(&mut self, frame: &[F], state: &Self::State) -> Result<usize, String> {
+        self.0.select(frame, state)
+    }
+    fn select_scored(&mut self, frame: &[F], state: &Self::State) -> Result<(usize, f64), String> {
+        self.0.scored(frame, state)
+    }
+    fn advance(&mut self, token: usize, state: &mut Self::State) -> Result<(), String> {
+        self.0.advance(token, state)
+    }
+}
+impl<F, H> RnntBeamTransition<F> for StrategyHead<'_, F, H> {
+    type State = PredictionState<H>;
+    fn start(&mut self, blank: usize) -> Result<Self::State, String> {
+        self.0.start(blank)
+    }
+    fn prepare_frame(&mut self, frame: &[F]) -> Result<(), String> {
+        self.0.prepare(frame)
+    }
+    fn distribution(&mut self, frame: &[F], state: &Self::State) -> Result<Vec<f32>, String> {
+        self.0.logits(frame, state)
+    }
+    fn advance(&mut self, token: usize, state: &Self::State) -> Result<Self::State, String> {
+        self.0.child(token, state)
+    }
+}
+struct BuiltinStrategy(DecodingMode);
+impl strategy::RnntStrategy for BuiltinStrategy {
+    fn search(&mut self, input: strategy::RnntInput<'_>) -> Result<strategy::RnntOutput, String> {
+        match input {
+            strategy::RnntInput::F32F32(context) => builtin_search(context, self.0),
+            strategy::RnntInput::F32F16(context) => builtin_search(context, self.0),
+            strategy::RnntInput::F16F16(context) => builtin_search(context, self.0),
+        }
+    }
+}
+pub(crate) fn builtin_strategy(mode: DecodingMode) -> Box<dyn strategy::RnntStrategy> {
+    Box::new(BuiltinStrategy(mode))
+}
+fn builtin_search<F, H>(
+    context: strategy::Context<'_, F, H>,
+    mode: DecodingMode,
+) -> Result<strategy::RnntOutput, String>
+where
+    F: rnnt::FiniteFrameValue + RnntBeamFrameValue,
+{
+    let (rows, head, control, blank, _vocabulary, cap, detail) = context.into_parts();
+    let settings = DecodeSettings {
+        blank,
+        cap,
+        detail,
+        control,
+        beam_width: match mode {
+            DecodingMode::Greedy => None,
+            DecodingMode::Beam { width } => Some(width.get()),
+        },
+    };
+    let (tokens, silence) =
+        decode_selected(&mut StrategyHead(head), &StrategyFrames(rows), &settings)?;
+    Ok(strategy::RnntOutput {
+        tokens,
+        silence: Some(silence),
+    })
+}
+
 impl WindowDecoder for RnntDecoder {
     fn silence_capability(&self) -> crate::SilenceCapability {
-        crate::SilenceCapability::TokenAbsence
+        self.strategy
+            .as_ref()
+            .map_or(crate::SilenceCapability::TokenAbsence, |strategy| {
+                strategy
+                    .descriptor()
+                    .capabilities()
+                    .silence
+                    .unwrap_or(crate::SilenceCapability::Unknown)
+            })
     }
 
     fn frame_rate(&self) -> FrameRate {
@@ -810,7 +902,27 @@ impl WindowDecoder for RnntDecoder {
         detail: crate::contracts::ScoreDetail,
         control: &crate::ExecutionControl,
     ) -> Result<Decoded, String> {
+        self.decode_with_output(
+            features,
+            strategy::OutputRequest {
+                detail,
+                ..strategy::OutputRequest::plain()
+            },
+            control,
+        )
+    }
+
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: strategy::OutputRequest,
+        control: &crate::ExecutionControl,
+    ) -> Result<Decoded, String> {
         control.checkpoint()?;
+        if let Some(strategy) = &self.strategy {
+            strategy.descriptor().admit(output)?;
+        }
+        let detail = output.detail;
         let started = Instant::now();
         let encoded = self.encoder.forward_rnnt(features)?;
         control.checkpoint()?;
@@ -819,45 +931,58 @@ impl WindowDecoder for RnntDecoder {
             blank: self.blank,
             cap: self.max_symbols_per_step,
             detail,
-            beam_width: self.beam_width,
+            beam_width: None,
             control,
         };
+        let vocabulary = self
+            .blank
+            .checked_add(1)
+            .ok_or("RNN-T vocabulary overflow")?;
+        macro_rules! decode_frames {
+            ($transition:expr, $values:expr, $count:expr, $variant:ident) => {{
+                let count = $count;
+                let (tokens, silence) = if let Some(strategy) = &mut self.strategy {
+                    let rows = strategy::Rows::new(&$values, count, self.encoder_dimension)?;
+                    let context = strategy::Context::new(
+                        rows,
+                        $transition,
+                        control,
+                        self.blank,
+                        vocabulary,
+                        self.max_symbols_per_step,
+                        detail,
+                    )?;
+                    let output = strategy.rnnt(strategy::RnntInput::$variant(context), output)?;
+                    (
+                        output.tokens,
+                        output.silence.unwrap_or_else(|| vec![false; count]),
+                    )
+                } else {
+                    let frames = OrtFrameSource {
+                        values: &$values,
+                        output_frames: count,
+                        encoder_dimension: self.encoder_dimension,
+                    };
+                    decode_selected($transition, &frames, &settings)?
+                };
+                (tokens, silence, count)
+            }};
+        }
         let (tokens, silence, output_frames) = match (&mut self.transition, encoded) {
             (Transition::F32(transition), EncodedRnntWindow::F32(values, count)) => {
-                let frames = OrtFrameSource {
-                    values: &values,
-                    output_frames: count,
-                    encoder_dimension: self.encoder_dimension,
-                };
-                let (tokens, silence) = decode_selected(transition, &frames, &settings)?;
-                (tokens, silence, count)
+                decode_frames!(transition, values, count, F32F32)
             }
             (Transition::F16(transition), EncodedRnntWindow::F32(values, count)) => {
-                let frames = OrtFrameSource {
-                    values: &values,
-                    output_frames: count,
-                    encoder_dimension: self.encoder_dimension,
-                };
-                let (tokens, silence) = decode_selected(transition, &frames, &settings)?;
-                (tokens, silence, count)
+                decode_frames!(transition, values, count, F32F16)
             }
             (Transition::F16(transition), EncodedRnntWindow::F16(values, count)) => {
-                let frames = OrtFrameSource {
-                    values: &values,
-                    output_frames: count,
-                    encoder_dimension: self.encoder_dimension,
-                };
-                let (tokens, silence) = decode_selected(transition, &frames, &settings)?;
-                (tokens, silence, count)
+                decode_frames!(transition, values, count, F16F16)
             }
             (Transition::F32(_), EncodedRnntWindow::F16(_, _)) => {
                 return Err("native FP16 encoder requires FP16 RNN-T heads".into());
             }
         };
         control.checkpoint()?;
-        if self.beam_width.is_some() && self.projector.is_none() {
-            return Err("RNN-T beam requires selected tokenizer projection".into());
-        }
         let ctc::ProjectedWords { words, spans } = ctc::project_words(
             &tokens,
             &self.vocabulary,
@@ -999,5 +1124,87 @@ mod beam_dispatch_tests {
     fn selected_mode_dispatches_both_frame_precisions() -> Result<(), String> {
         verify_dispatch(Frames(vec![1.0_f32]))?;
         verify_dispatch(Frames(vec![half::f16::from_f32(1.0)]))
+    }
+}
+
+#[cfg(test)]
+mod strategy_bridge_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Head {
+        selections: usize,
+        rows: usize,
+        children: usize,
+    }
+    impl<F, H> strategy::Head<F, H> for Head {
+        fn start(&mut self, _: usize) -> Result<PredictionState<H>, String> {
+            Ok(PredictionState {
+                decoder: vec![],
+                hidden: vec![],
+                cell: vec![],
+            })
+        }
+        fn prepare(&mut self, _: &[F]) -> Result<(), String> {
+            Ok(())
+        }
+        fn select(&mut self, _: &[F], _: &PredictionState<H>) -> Result<usize, String> {
+            self.selections += 1;
+            Ok(2)
+        }
+        fn scored(&mut self, _: &[F], _: &PredictionState<H>) -> Result<(usize, f64), String> {
+            self.selections += 1;
+            Ok((2, -0.5))
+        }
+        fn logits(&mut self, _: &[F], _: &PredictionState<H>) -> Result<Vec<f32>, String> {
+            self.rows += 1;
+            Ok(vec![0.0, 0.0, 1.0])
+        }
+        fn advance(&mut self, _: usize, _: &mut PredictionState<H>) -> Result<(), String> {
+            Ok(())
+        }
+        fn child(
+            &mut self,
+            _: usize,
+            _: &PredictionState<H>,
+        ) -> Result<PredictionState<H>, String> {
+            self.children += 1;
+            Ok(PredictionState {
+                decoder: vec![],
+                hidden: vec![],
+                cell: vec![],
+            })
+        }
+    }
+    fn verify<F: rnnt::FiniteFrameValue + RnntBeamFrameValue, H>(
+        values: &[F],
+    ) -> Result<(), String> {
+        let control = crate::ExecutionControl::without_deadline();
+        let mut head = Head::default();
+        let rows = strategy::Rows::new(values, 1, 1)?;
+        let context: strategy::Context<'_, F, H> =
+            strategy::Context::new(rows, &mut head, &control, 2, 3, 1, crate::ScoreDetail::None)?;
+        let output = builtin_search(context, DecodingMode::Greedy)?;
+        assert!(output.tokens.is_empty());
+        assert_eq!(output.silence, Some(vec![true]));
+        assert_eq!((head.selections, head.rows), (1, 0));
+        let rows = strategy::Rows::new(values, 1, 1)?;
+        let context: strategy::Context<'_, F, H> =
+            strategy::Context::new(rows, &mut head, &control, 2, 3, 1, crate::ScoreDetail::None)?;
+        let _ = builtin_search(
+            context,
+            DecodingMode::Beam {
+                width: std::num::NonZeroUsize::new(2).unwrap(),
+            },
+        )?;
+        assert_eq!(head.selections, 1);
+        assert!(head.rows > 0 && head.children > 0);
+        Ok(())
+    }
+    #[test]
+    fn builtins_dispatch_all_supported_precision_pairs() -> Result<(), String> {
+        verify::<f32, f32>(&[1.0])?;
+        verify::<f32, half::f16>(&[1.0])?;
+        verify::<half::f16, half::f16>(&[half::f16::ONE])
     }
 }

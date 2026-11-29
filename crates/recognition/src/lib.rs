@@ -28,6 +28,7 @@ mod ort_vad;
 mod provider;
 pub mod rnnt;
 pub mod rnnt_beam;
+pub mod strategy;
 pub mod vad;
 mod vad_provider;
 

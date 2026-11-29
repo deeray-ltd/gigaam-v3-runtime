@@ -407,7 +407,7 @@ help or version command grammar.
 asr transcribe FILE [--model DIR] [--variant ID] [--ep cpu|cuda|tensorrt] [--ort-dylib PATH]
                     [--fp16] [--ctc-precision fp32|fp16io32|fp16] [--decoding greedy|beam] [--beam-width N] [--rnnt] [--rnnt-precision fp32|fp16] [--window S] [--overlap S] [--pad]
                     [--words] [--split-channels] [--turns] [--turn-gap S]
-                    [--evidence PATH] [--evidence-version 1|2|3]
+                    [--evidence PATH] [--evidence-version 1|2|3|4]
                     [--vad] [--vad-threshold F] [--vad-neg-threshold F]
                     [--vad-min-speech-ms N] [--vad-min-silence-ms N] [--vad-speech-pad-ms N]
 
@@ -579,7 +579,11 @@ environment follow [OPERATIONS.md](OPERATIONS.md).
 ### Search mode and CTC evidence
 
 For Service and CLI transcribe, stream and dialog, `--decoding` / `ASR_DECODING` selects
-`greedy` or `beam`; absent selects greedy. Beam requires an explicit positive `--beam-width`
+a strategy linked into the build for the selected model family. The stock choices are
+`greedy` and `beam`, with greedy selected by default. Additional linked strategies use a
+V3 model package. Repeat `--decoding-param KEY=VALUE` for strategy-specific settings.
+Keys must be nonempty and unique. The selected strategy validates values and rejects unknown
+keys before native initialization. Beam requires an explicit positive `--beam-width`
 or `ASR_BEAM_WIDTH`; equal command/environment values agree, conflicting values and a width
 with greedy refuse. Beam requires a selected V3 package. Native WebSocket remains CTC-only;
 beam uses a VAD endpoint and a blank endpoint request refuses before upgrade. CLI stream and
@@ -593,6 +597,20 @@ alignment mask, not acoustic silence. V1/V2 remain greedy-only and retain their 
 with either refuses before file creation. RNN-T evidence remains unsupported. The Rust
 `WindowEvidence::labels()` accessor returns only greedy argmax as an option; callers that
 need both CTC kinds use `frame_labels()` and inspect its kind.
+
+Registered CTC strategies with compatible frame labels and masks use `--evidence-version 4`.
+Version 4 retains the V3 window and coverage records and records the effective selection
+after the model header:
+
+```text
+decoding family ctc id <length:hex> parameters <count>
+decoding_parameter key <length:hex> value <length:hex>
+```
+
+Parameter entries appear in key order. Each string field gives its UTF-8 byte length,
+a colon, and the lowercase hex encoding of those bytes. An empty string is `0:`.
+Version 4 is also available for the supplied CTC strategies. Incompatible evidence
+requests are refused before the output file is created.
 
 ### CUDA graph-assignment verification
 

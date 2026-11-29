@@ -135,10 +135,23 @@ pub(crate) fn prepare_stream<F>(
         MultiChannelStreamSetup, MultiChannelStreamSetupInput, SelectionWindowSamples,
         SourceChannelCount, StreamingChannelPolicy, TurnGap,
     };
-    validate_endpoint_capability(
-        input.config.endpoint_source(),
-        context.capabilities.silence_capability(),
-    )?;
+    if input.config.endpoint_source() == EndpointSource::Blank {
+        if let Some(descriptor) = context.capabilities.scheduler.strategy_descriptor() {
+            descriptor
+                .admit(gigaam_recognition::strategy::OutputRequest {
+                    silence: Some(gigaam_recognition::SilenceCapability::LegacyBlank),
+                    ..gigaam_recognition::strategy::OutputRequest::plain()
+                })
+                .map_err(|_| {
+                    "selected decoder does not support blank stream endpointing".to_string()
+                })?;
+        } else {
+            validate_endpoint_capability(
+                input.config.endpoint_source(),
+                context.capabilities.silence_capability(),
+            )?;
+        }
+    }
     if needs_vad(&input.config) {
         context
             .capabilities

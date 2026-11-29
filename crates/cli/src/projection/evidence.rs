@@ -98,36 +98,132 @@ pub(crate) struct EvidenceWriter {
     writer: Mutex<BufWriter<File>>,
     failure: Mutex<Option<String>>,
     version: EvidenceVersion,
-    mode: gigaam_recognition::DecodingMode,
+    label_kind: gigaam_recognition::FrameLabelKind,
     emitted_windows: Mutex<BTreeMap<usize, usize>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EvidenceDecoding<'a> {
+    Builtin(gigaam_recognition::DecodingMode),
+    Registered(&'a gigaam_recognition::strategy::StrategyDescriptor),
+}
+
+fn selection(
+    version: EvidenceVersion,
+    decoding: EvidenceDecoding<'_>,
+) -> Result<(gigaam_recognition::FrameLabelKind, String), String> {
+    use gigaam_recognition::{DecodingMode, FrameLabelKind, SilenceCapability};
+    let (legacy, labels, silence) = match decoding {
+        EvidenceDecoding::Builtin(mode) => (
+            Some(mode),
+            Some(match mode {
+                DecodingMode::Greedy => FrameLabelKind::GreedyArgmax,
+                DecodingMode::Beam { .. } => FrameLabelKind::CtcRepresentativePath,
+            }),
+            Some(match mode {
+                DecodingMode::Greedy => SilenceCapability::LegacyBlank,
+                DecodingMode::Beam { .. } => SilenceCapability::RepresentativeAlignment,
+            }),
+        ),
+        EvidenceDecoding::Registered(descriptor) => {
+            if descriptor.family() != gigaam_model_package::ModelFamily::Ctc {
+                return Err("evidence requires CTC frame labels".into());
+            }
+            let caps = descriptor.capabilities();
+            (descriptor.legacy_mode(), caps.labels, caps.silence)
+        }
+    };
+    let labels = labels.ok_or("evidence requires CTC frame labels")?;
+    let required_silence = match labels {
+        FrameLabelKind::GreedyArgmax => SilenceCapability::LegacyBlank,
+        FrameLabelKind::CtcRepresentativePath => SilenceCapability::RepresentativeAlignment,
+    };
+    if silence != Some(required_silence) {
+        return Err("evidence requires a compatible silence mask".into());
+    }
+    let mut line = String::new();
+    if version != EvidenceVersion::V4 {
+        match (legacy, labels, version) {
+            (Some(DecodingMode::Greedy), FrameLabelKind::GreedyArgmax, _) => {
+                if version == EvidenceVersion::V3 {
+                    line.push_str("decoding ctc-greedy width none\n");
+                }
+            }
+            (
+                Some(DecodingMode::Beam { width }),
+                FrameLabelKind::CtcRepresentativePath,
+                EvidenceVersion::V3,
+            ) => {
+                line = format!("decoding ctc-prefix-beam width {width}\n");
+            }
+            _ => return Err(
+                "unsupported legacy evidence selection; registered strategies require version 4"
+                    .into(),
+            ),
+        }
+    } else {
+        let (id, parameters) = match decoding {
+            EvidenceDecoding::Registered(descriptor) => {
+                (descriptor.id().to_owned(), descriptor.parameters().clone())
+            }
+            EvidenceDecoding::Builtin(DecodingMode::Greedy) => ("greedy".into(), BTreeMap::new()),
+            EvidenceDecoding::Builtin(DecodingMode::Beam { width }) => (
+                "beam".into(),
+                BTreeMap::from([("width".into(), width.to_string())]),
+            ),
+        };
+        line = format!(
+            "decoding family ctc id {} parameters {}\n",
+            encoded(&id),
+            parameters.len()
+        );
+        for (key, value) in parameters {
+            line.push_str(&format!(
+                "decoding_parameter key {} value {}\n",
+                encoded(&key),
+                encoded(&value)
+            ));
+        }
+    }
+    Ok((labels, line))
+}
+
+fn encoded(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut output = format!("{}:", value.len());
+    for byte in value.bytes() {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 impl EvidenceWriter {
-    /// Creates the evidence file at an already-validated path and writes the selected version and
-    /// `model` header lines.
+    pub(crate) fn preflight(
+        version: EvidenceVersion,
+        decoding: EvidenceDecoding<'_>,
+    ) -> Result<(), String> {
+        selection(version, decoding).map(|_| ())
+    }
+
+    /// Creates the evidence file only after validating the complete selection header.
     pub(crate) fn create(
         path: &Path,
         header: EvidenceModelHeader<'_>,
         version: EvidenceVersion,
-        mode: gigaam_recognition::DecodingMode,
+        decoding: EvidenceDecoding<'_>,
     ) -> Result<Self, String> {
-        if version != EvidenceVersion::V3 && mode != gigaam_recognition::DecodingMode::Greedy {
-            return Err("beam evidence requires version 3".into());
-        }
+        let (label_kind, line) = selection(version, decoding)?;
         let file = File::create(path)
             .map_err(|error| format!("--evidence {}: {error}", path.display()))?;
         let mut writer = BufWriter::new(file);
         write_model_header(&mut writer, &header, version)
+            .and_then(|_| writer.write_all(line.as_bytes()))
             .map_err(|error| format!("--evidence {}: {error}", path.display()))?;
-        if version == EvidenceVersion::V3 {
-            write_decoding_line(&mut writer, mode)
-                .map_err(|error| format!("--evidence {}: {error}", path.display()))?;
-        }
         Ok(Self {
             writer: Mutex::new(writer),
             failure: Mutex::new(None),
             version,
-            mode,
+            label_kind,
             emitted_windows: Mutex::new(BTreeMap::new()),
         })
     }
@@ -170,7 +266,7 @@ impl EvidenceWriter {
             .expect("evidence writer lock must not be poisoned");
         match self.version {
             EvidenceVersion::V1 => writer.flush(),
-            EvidenceVersion::V2 | EvidenceVersion::V3 => {
+            EvidenceVersion::V2 | EvidenceVersion::V3 | EvidenceVersion::V4 => {
                 let selected = result
                     .selection()
                     .channels()
@@ -232,7 +328,9 @@ impl WindowEvidenceObserver for EvidenceWriter {
             .writer
             .lock()
             .expect("evidence writer lock must not be poisoned");
-        if let Err(error) = write_window_checked(&mut *writer, &record, self.version, self.mode) {
+        if let Err(error) =
+            write_window_checked(&mut *writer, &record, self.version, self.label_kind)
+        {
             drop(writer);
             self.record_failure(error.to_string());
             return;
@@ -254,6 +352,7 @@ impl WindowEvidenceObserver for EvidenceWriter {
     }
 }
 
+#[cfg(test)]
 fn write_decoding_line(
     writer: &mut dyn Write,
     mode: gigaam_recognition::DecodingMode,
@@ -277,6 +376,7 @@ fn write_model_header(
         EvidenceVersion::V1 => "v1",
         EvidenceVersion::V2 => "v2",
         EvidenceVersion::V3 => "v3",
+        EvidenceVersion::V4 => "v4",
     };
     writeln!(writer, "evidence {version}")?;
     writeln!(
@@ -374,16 +474,8 @@ fn write_window_checked(
     writer: &mut dyn Write,
     record: &WindowRecord<'_>,
     version: EvidenceVersion,
-    mode: gigaam_recognition::DecodingMode,
+    expected: gigaam_recognition::FrameLabelKind,
 ) -> io::Result<()> {
-    let expected = match mode {
-        gigaam_recognition::DecodingMode::Greedy => {
-            gigaam_recognition::FrameLabelKind::GreedyArgmax
-        }
-        gigaam_recognition::DecodingMode::Beam { .. } => {
-            gigaam_recognition::FrameLabelKind::CtcRepresentativePath
-        }
-    };
     if record.label_kind != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -404,7 +496,7 @@ fn write_window(
             "evidence v2 requires a physical source channel",
         ));
     }
-    if version != EvidenceVersion::V3
+    if matches!(version, EvidenceVersion::V1 | EvidenceVersion::V2)
         && record.label_kind != gigaam_recognition::FrameLabelKind::GreedyArgmax
     {
         return Err(io::Error::new(
@@ -437,7 +529,7 @@ fn write_window(
         record.output_frames,
         record.keep_until_sec,
     )?;
-    if version == EvidenceVersion::V3 {
+    if matches!(version, EvidenceVersion::V3 | EvidenceVersion::V4) {
         match record.label_kind {
             gigaam_recognition::FrameLabelKind::GreedyArgmax => {
                 writeln!(writer, "label_kind greedy-argmax mask_kind legacy-blank")?
@@ -497,6 +589,134 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn v4_registered_descriptor_writes_complete_file_with_encoded_parameters() {
+        use gigaam_model_package::{ModelFamily, VariantPackage};
+        use gigaam_recognition::strategy::{
+            DecodingParameters, DecodingRequest, PreparedStrategy, Strategy, StrategyCapabilities,
+            StrategyFactory, StrategyGeometry, StrategyRegistry,
+        };
+        use gigaam_recognition::{FrameLabelKind, SilenceCapability};
+        struct Factory;
+        struct Prepared(DecodingParameters);
+        impl StrategyFactory for Factory {
+            fn identity(&self) -> (ModelFamily, &str) {
+                (ModelFamily::Ctc, "é\n")
+            }
+            fn prepare(
+                &self,
+                geometry: StrategyGeometry,
+                parameters: &DecodingParameters,
+            ) -> Result<Box<dyn PreparedStrategy>, String> {
+                assert_eq!((geometry.vocabulary, geometry.blank), (3, 2));
+                Ok(Box::new(Prepared(parameters.clone())))
+            }
+        }
+        impl PreparedStrategy for Prepared {
+            fn capabilities(&self) -> StrategyCapabilities {
+                StrategyCapabilities {
+                    token_scores: false,
+                    labels: Some(FrameLabelKind::GreedyArgmax),
+                    silence: Some(SilenceCapability::LegacyBlank),
+                }
+            }
+            fn effective_parameters(&self) -> DecodingParameters {
+                self.0.clone()
+            }
+            fn create(&self) -> Strategy {
+                panic!("selection test does not execute strategy")
+            }
+        }
+        let root = std::env::temp_dir().join(format!("gigaam-v4-evidence-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("unique test root");
+        let config = "format_version=3\nvariant=v3_ctc\nartifact_format=onnx\nsample_rate=16000\nn_mels=64\nhop_length=160\nwin_length=320\nn_fft=320\ncenter=false\nlog_clamp_min=1e-09\nlog_clamp_max=1000000000\nsubsampling_factor=4\nframes_per_sec=25\nfrontend.window=stft_window.f32\nfrontend.filterbank=mel_fbank.f32\ntokenizer.kind=characters\ntokenizer.vocab=vocab.txt\ntokenizer.vocab_size=2\ntokenizer.blank_id=2\nctc.encoder_fp32=encoder.onnx\nctc.input_names=features,feature_lengths\nctc.output_names=log_probs,encoded_lengths\nctc.out_dim=3\nctc.out_layout=t_d\nvad.model=silero_vad.onnx\n";
+        std::fs::write(root.join("config.kv"), config).unwrap();
+        let package = VariantPackage::open(&root).unwrap();
+        let mut registry = StrategyRegistry::new();
+        registry.register(Box::new(Factory)).unwrap();
+        let request = DecodingRequest::resolve(
+            Some("é\n"),
+            None,
+            None,
+            None,
+            &["z=".into(), "a=é\n".into()],
+        )
+        .unwrap();
+        let prepared = registry.prepare(&package, &request).unwrap();
+        let decoding = super::EvidenceDecoding::Registered(prepared.descriptor());
+        let path = root.join("evidence");
+        let header = || EvidenceModelHeader {
+            model_id: "model",
+            frames_per_sec: 25.0,
+            blank: 2,
+            vocab_size: 2,
+            space: None,
+            subsampling: 4,
+        };
+        assert!(
+            super::EvidenceWriter::create(&path, header(), EvidenceVersion::V3, decoding).is_err()
+        );
+        assert!(!path.exists());
+        let writer =
+            super::EvidenceWriter::create(&path, header(), EvidenceVersion::V4, decoding).unwrap();
+        writer
+            .write_audio_header(EvidenceAudioHeader {
+                audio_name: "a.wav",
+                sample_rate: 16000,
+                samples: 0,
+                total_seconds: 0.0,
+            })
+            .unwrap();
+        writer.write_vad_policy(None).unwrap();
+        {
+            let mut output = writer.writer.lock().unwrap();
+            let record = WindowRecord {
+                channel: Some(0),
+                frontend_origin_sample: 0,
+                index: 0,
+                kind: WindowKind::Body,
+                start_sec: 0.0,
+                end_sec: 1.0,
+                first_sample: 0,
+                first_feature_frame: 0,
+                feature_frames: 1,
+                residue: 0,
+                origin: 0,
+                output_frames: 1,
+                keep_until_sec: 1.0,
+                label_kind: FrameLabelKind::GreedyArgmax,
+                labels: &[0],
+                mask: &[true],
+                tokens: &[],
+                word_spans: &[],
+            };
+            super::write_window_checked(
+                &mut *output,
+                &record,
+                EvidenceVersion::V4,
+                writer.label_kind,
+            )
+            .unwrap();
+            super::write_completion(
+                &mut *output,
+                &super::Coverage {
+                    source_channels: 1,
+                    selected: &[0],
+                    duplicate: gigaam_transcription::DuplicateClassification::NotDualMono,
+                    emitted_windows: &std::collections::BTreeMap::from([(0, 1)]),
+                },
+            )
+            .unwrap();
+        }
+        drop(writer);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "evidence v4\nmodel model frames_per_sec 25 blank 2 vocab_size 2 space none subsampling 4\ndecoding family ctc id 3:c3a90a parameters 2\ndecoding_parameter key 1:61 value 3:c3a90a\ndecoding_parameter key 1:7a value 0:\naudio a.wav sample_rate 16000 samples 0 total_seconds 0\nvad disabled\nwindow 0 channel 0 frontend_origin_sample 0 kind body start_sec 0 end_sec 1 first_sample 0 first_feature_frame 0 feature_frames 1 residue 0 origin 0 output_frames 1 keep_until_sec 1\nlabel_kind greedy-argmax mask_kind legacy-blank\nlabels 0\nmask 1\ntokens\nwords\nend\ncoverage source_channels 1 selected_channels 0 duplicate not-dual-mono\nchannel_windows 0 emitted 1\ncomplete\n"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn beam_evidence_version_is_checked_before_file_creation() {
         let root =
             std::env::temp_dir().join(format!("gigaam-beam-evidence-{}", std::process::id()));
@@ -513,10 +733,23 @@ mod tests {
         let mode = gigaam_recognition::DecodingMode::Beam {
             width: std::num::NonZeroUsize::new(2).expect("positive width"),
         };
-        assert!(super::EvidenceWriter::create(&path, header(), EvidenceVersion::V2, mode).is_err());
+        assert!(
+            super::EvidenceWriter::create(
+                &path,
+                header(),
+                EvidenceVersion::V2,
+                super::EvidenceDecoding::Builtin(mode)
+            )
+            .is_err()
+        );
         assert!(!path.exists());
-        let writer = super::EvidenceWriter::create(&path, header(), EvidenceVersion::V3, mode)
-            .expect("V3 beam accepted");
+        let writer = super::EvidenceWriter::create(
+            &path,
+            header(),
+            EvidenceVersion::V3,
+            super::EvidenceDecoding::Builtin(mode),
+        )
+        .expect("V3 beam accepted");
         drop(writer);
         let text = std::fs::read_to_string(&path).expect("evidence header");
         assert!(text.starts_with("evidence v3\nmodel "));
@@ -569,8 +802,13 @@ mod tests {
         super::write_decoding_line(&mut bytes, mode).expect("selection");
         write_audio_header_line(&mut bytes, &audio).expect("audio");
         super::write_vad_policy_line(&mut bytes, None).expect("policy");
-        super::write_window_checked(&mut bytes, &record, EvidenceVersion::V3, mode)
-            .expect("window");
+        super::write_window_checked(
+            &mut bytes,
+            &record,
+            EvidenceVersion::V3,
+            FrameLabelKind::CtcRepresentativePath,
+        )
+        .expect("window");
         let counts = std::collections::BTreeMap::from([(1, 1)]);
         super::write_completion(
             &mut bytes,
@@ -689,7 +927,7 @@ mod tests {
                 &mut mismatched,
                 &record,
                 EvidenceVersion::V3,
-                gigaam_recognition::DecodingMode::Greedy
+                gigaam_recognition::FrameLabelKind::GreedyArgmax
             )
             .is_err()
         );

@@ -23,8 +23,9 @@ use std::time::Instant;
 pub(crate) fn run(
     invocation: StreamInvocation,
     provider: &gigaam_recognition::SelectedVadProvider,
+    strategies: &gigaam_recognition::strategy::StrategyRegistry,
 ) -> Result<(), String> {
-    let mode = configuration::decoding(&invocation.runtime)?;
+    let request = configuration::decoding(&invocation.runtime)?;
     let precision = configuration::ctc_precision(
         invocation.ctc_precision,
         invocation.precision == gigaam_model_package::EncoderPrecision::Fp16Io32,
@@ -47,17 +48,21 @@ pub(crate) fn run(
         composition::resolve_variant(&invocation.runtime)?,
     )?;
     package.require_ctc()?;
-    package.require_mode(mode)?;
+    let strategy = package.prepare(strategies, &request)?;
     let sample_rate = composition::package_sample_rate(&package)?;
     let config = invocation
         .stream_policy
         .bind(sample_rate)
         .map_err(|error| format!("stream configuration: {error}"))?;
-    if mode != gigaam_recognition::DecodingMode::Greedy
-        && config.endpoint_source() == gigaam_transcription::EndpointSource::Blank
-    {
-        return Err("beam decoding requires a non-blank endpoint".into());
-    }
+    strategy.admit(gigaam_recognition::strategy::OutputRequest {
+        detail: gigaam_recognition::ScoreDetail::None,
+        labels: gigaam_recognition::strategy::LabelRequest::None,
+        silence: if config.endpoint_source() == gigaam_transcription::EndpointSource::Blank {
+            Some(gigaam_recognition::SilenceCapability::LegacyBlank)
+        } else {
+            None
+        },
+    })?;
     let batch_config = BatchConfig::new(
         config.sample_rate(),
         config.window_sec(),
@@ -74,7 +79,10 @@ pub(crate) fn run(
         &package,
         &runtime,
         &native,
-        composition::CtcSelection { precision, mode },
+        composition::CtcSelection {
+            precision,
+            strategy: &strategy,
+        },
     )
     .map_err(|error| format!("decoder: {error}"))?;
     let effective_precision = recognizer.encoder_precision();

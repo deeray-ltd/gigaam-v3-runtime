@@ -117,6 +117,26 @@ fn greedy_masked_in_context(
 ) -> Result<GreedyMaskedOutput, String> {
     control.checkpoint()?;
     validate_greedy_input(log_probabilities, frames, vocabulary, blank, space)?;
+    greedy_masked_validated(
+        log_probabilities,
+        frames,
+        vocabulary,
+        blank,
+        space,
+        scored,
+        control,
+    )
+}
+
+fn greedy_masked_validated(
+    log_probabilities: &[f32],
+    frames: usize,
+    vocabulary: usize,
+    blank: usize,
+    space: Option<usize>,
+    scored: bool,
+    control: &crate::ExecutionControl,
+) -> Result<GreedyMaskedOutput, String> {
     let mut out = Vec::new();
     let mut silence = Vec::with_capacity(frames);
     let mut labels = Vec::with_capacity(frames);
@@ -334,12 +354,127 @@ pub(crate) fn project_words(
     }
 }
 
+struct BuiltinCtcStrategy(crate::DecodingMode);
+
+pub(crate) fn builtin_strategy(mode: crate::DecodingMode) -> Box<dyn crate::strategy::CtcStrategy> {
+    Box::new(BuiltinCtcStrategy(mode))
+}
+
+impl crate::strategy::CtcStrategy for BuiltinCtcStrategy {
+    fn search(
+        &mut self,
+        input: crate::strategy::CtcInput<'_>,
+    ) -> Result<crate::strategy::CtcOutput, String> {
+        let (tokens, silence, labels) = decode_ctc_impl(
+            Some(&input),
+            self.0,
+            input.rows().values(),
+            input.rows().len(),
+            input.rows().width(),
+            input.blank(),
+            input.silence(),
+            input.detail(),
+            input.control(),
+        )?;
+        Ok(crate::strategy::CtcOutput {
+            tokens,
+            silence: Some(silence),
+            labels: Some(labels),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ctc(
+    mode: crate::DecodingMode,
+    values: &[f32],
+    frames: usize,
+    vocabulary: usize,
+    blank: usize,
+    silence_policy: CtcSilencePolicy,
+    detail: crate::ScoreDetail,
+    control: &crate::ExecutionControl,
+) -> Result<(Vec<Token>, Vec<bool>, crate::FrameLabels), String> {
+    decode_ctc_impl(
+        None,
+        mode,
+        values,
+        frames,
+        vocabulary,
+        blank,
+        silence_policy,
+        detail,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ctc_impl(
+    validated: Option<&crate::strategy::CtcInput<'_>>,
+    mode: crate::DecodingMode,
+    values: &[f32],
+    frames: usize,
+    vocabulary: usize,
+    blank: usize,
+    silence_policy: CtcSilencePolicy,
+    detail: crate::ScoreDetail,
+    control: &crate::ExecutionControl,
+) -> Result<(Vec<Token>, Vec<bool>, crate::FrameLabels), String> {
+    match mode {
+        crate::DecodingMode::Greedy => {
+            let greedy = if validated.is_some() {
+                greedy_masked_validated
+            } else {
+                greedy_masked_in_context
+            };
+            let (tokens, silence, labels) = greedy(
+                values,
+                frames,
+                vocabulary,
+                blank,
+                silence_policy.space_token(),
+                detail == crate::ScoreDetail::TokenLogProbabilities,
+                control,
+            )?;
+            Ok((
+                tokens,
+                silence,
+                crate::FrameLabels::new(crate::FrameLabelKind::GreedyArgmax, labels),
+            ))
+        }
+        crate::DecodingMode::Beam { width } => {
+            let options = crate::ctc_beam::CtcBeamOptions {
+                blank,
+                width: width.get(),
+                detail,
+            };
+            let input = match validated {
+                Some(input) => crate::ctc_beam::CtcBeamInput::from_validated(input, options)?,
+                None => crate::ctc_beam::CtcBeamInput::new(values, frames, vocabulary, options)?,
+            };
+            let (labels, tokens) =
+                crate::ctc_beam::decode(&input, || control.checkpoint())?.into_parts();
+            validate_beam_alignment(&labels, &tokens, blank, vocabulary)?;
+            let silence = labels
+                .iter()
+                .map(|label| *label == blank || Some(*label) == silence_policy.space_token())
+                .collect();
+            Ok((
+                tokens,
+                silence,
+                crate::FrameLabels::new(crate::FrameLabelKind::CtcRepresentativePath, labels),
+            ))
+        }
+    }
+}
+
 /// CTC decoder over an injected encoder port.
 pub struct CtcDecoder<E: Encoder> {
     encoder: E,
     vocabulary: Vec<String>,
     projector: Option<crate::TokenTextProjector>,
     mode: crate::DecodingMode,
+    strategy: Option<crate::strategy::BoundStrategy>,
     blank: usize,
     silence_policy: CtcSilencePolicy,
     frame_rate: FrameRate,
@@ -373,6 +508,7 @@ impl<E: Encoder> CtcDecoder<E> {
             vocabulary,
             projector: None,
             mode: crate::DecodingMode::Greedy,
+            strategy: None,
             blank,
             silence_policy,
             frame_rate,
@@ -408,8 +544,14 @@ impl<E: Encoder> CtcDecoder<E> {
         Ok(decoder)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_mode(mut self, mode: crate::DecodingMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    pub(crate) fn with_strategy(mut self, strategy: crate::strategy::BoundStrategy) -> Self {
+        self.strategy = Some(strategy);
         self
     }
 
@@ -424,6 +566,13 @@ impl<E: Encoder> CtcDecoder<E> {
 
 impl<E: Encoder> WindowDecoder for CtcDecoder<E> {
     fn silence_capability(&self) -> crate::SilenceCapability {
+        if let Some(strategy) = &self.strategy {
+            return strategy
+                .descriptor()
+                .capabilities()
+                .silence
+                .unwrap_or(crate::SilenceCapability::Unknown);
+        }
         match self.mode {
             crate::DecodingMode::Greedy => crate::SilenceCapability::LegacyBlank,
             crate::DecodingMode::Beam { .. } => crate::SilenceCapability::RepresentativeAlignment,
@@ -453,54 +602,62 @@ impl<E: Encoder> WindowDecoder for CtcDecoder<E> {
         detail: crate::contracts::ScoreDetail,
         control: &crate::ExecutionControl,
     ) -> Result<Decoded, String> {
+        self.decode_with_output(
+            features,
+            crate::strategy::OutputRequest {
+                detail,
+                ..crate::strategy::OutputRequest::plain()
+            },
+            control,
+        )
+    }
+
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: crate::strategy::OutputRequest,
+        control: &crate::ExecutionControl,
+    ) -> Result<Decoded, String> {
         control.checkpoint()?;
+        if let Some(strategy) = &self.strategy {
+            strategy.descriptor().admit(output)?;
+        }
+        let detail = output.detail;
         let started = Instant::now();
         let (log_probabilities, output_frames) = self.encoder.forward(features)?;
         control.checkpoint()?;
         let encoder_seconds = started.elapsed().as_secs_f64();
-        let (tokens, silence, labels) = match self.mode {
-            crate::DecodingMode::Greedy => {
-                let (tokens, silence, labels) = greedy_masked_in_context(
-                    &log_probabilities,
-                    output_frames,
-                    self.encoder.out_dim(),
-                    self.blank,
-                    self.silence_policy.space_token(),
-                    detail == crate::ScoreDetail::TokenLogProbabilities,
-                    control,
-                )?;
-                (
-                    tokens,
-                    silence,
-                    crate::FrameLabels::new(crate::FrameLabelKind::GreedyArgmax, labels),
-                )
-            }
-            crate::DecodingMode::Beam { width } => {
-                let input = crate::ctc_beam::CtcBeamInput::new(
-                    &log_probabilities,
-                    output_frames,
-                    self.encoder.out_dim(),
-                    crate::ctc_beam::CtcBeamOptions {
-                        blank: self.blank,
-                        width: width.get(),
-                        detail,
-                    },
-                )?;
-                let (labels, tokens) =
-                    crate::ctc_beam::decode(&input, || control.checkpoint())?.into_parts();
-                validate_beam_alignment(&labels, &tokens, self.blank, self.encoder.out_dim())?;
-                let silence = labels
-                    .iter()
-                    .map(|label| {
-                        *label == self.blank || Some(*label) == self.silence_policy.space_token()
-                    })
-                    .collect();
-                (
-                    tokens,
-                    silence,
-                    crate::FrameLabels::new(crate::FrameLabelKind::CtcRepresentativePath, labels),
-                )
-            }
+        let (tokens, silence, labels) = if let Some(strategy) = &mut self.strategy {
+            let rows = crate::strategy::Rows::new(
+                &log_probabilities,
+                output_frames,
+                self.encoder.out_dim(),
+            )?;
+            let input = crate::strategy::CtcInput::new(
+                rows,
+                self.blank,
+                self.silence_policy,
+                detail,
+                control,
+            )?;
+            let output = strategy.ctc(input, output)?;
+            (
+                output.tokens,
+                output.silence.unwrap_or_else(|| vec![false; output_frames]),
+                output.labels,
+            )
+        } else {
+            let (tokens, silence, labels) = decode_ctc(
+                self.mode,
+                &log_probabilities,
+                output_frames,
+                self.encoder.out_dim(),
+                self.blank,
+                self.silence_policy,
+                detail,
+                control,
+            )?;
+            (tokens, silence, Some(labels))
         };
         control.checkpoint()?;
         let ProjectedWords {
@@ -513,15 +670,25 @@ impl<E: Encoder> WindowDecoder for CtcDecoder<E> {
             self.frame_rate,
         )?;
         control.checkpoint()?;
-        Decoded::new_with_frame_labels(crate::DecodedFrameLabelsInput {
-            words,
-            silence,
-            output_frames,
-            encoder_seconds,
-            frame_labels: labels,
-            tokens,
-            word_spans,
-        })
+        match labels {
+            Some(frame_labels) => Decoded::new_with_frame_labels(crate::DecodedFrameLabelsInput {
+                words,
+                silence,
+                output_frames,
+                encoder_seconds,
+                frame_labels,
+                tokens,
+                word_spans,
+            }),
+            None => Decoded::new_with_tokens(crate::contracts::DecodedTokensInput {
+                words,
+                silence,
+                output_frames,
+                encoder_seconds,
+                tokens,
+                word_spans,
+            }),
+        }
     }
 }
 
@@ -583,6 +750,119 @@ mod tests {
 
     fn frame_rate() -> FrameRate {
         FrameRate::new(25.0).expect("test frame rate is finite and positive")
+    }
+
+    #[test]
+    fn requested_outputs_are_optional_and_preflight_precedes_encoder() -> Result<(), String> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct CountingEncoder(Arc<AtomicUsize>);
+        impl Encoder for CountingEncoder {
+            fn out_dim(&self) -> usize {
+                2
+            }
+            fn forward(&mut self, _: FeatureMatrixView<'_>) -> Result<(Vec<f32>, usize), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok((vec![1.0, 0.0], 1))
+            }
+        }
+        struct OptionalLabels;
+        impl crate::strategy::CtcStrategy for OptionalLabels {
+            fn search(
+                &mut self,
+                input: crate::strategy::CtcInput<'_>,
+            ) -> Result<crate::strategy::CtcOutput, String> {
+                assert_eq!(
+                    input.requested_output(),
+                    crate::strategy::OutputRequest::plain()
+                );
+                Ok(crate::strategy::CtcOutput {
+                    tokens: vec![Token::new(0, 0)],
+                    labels: None,
+                    silence: None,
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bound = crate::strategy::BoundStrategy::for_test(
+            crate::strategy::StrategyGeometry {
+                vocabulary: 2,
+                blank: 1,
+                max_symbols_per_step: None,
+            },
+            crate::strategy::StrategyCapabilities {
+                token_scores: false,
+                labels: Some(crate::FrameLabelKind::GreedyArgmax),
+                silence: Some(crate::SilenceCapability::LegacyBlank),
+            },
+            Box::new(OptionalLabels),
+        );
+        let mut decoder = CtcDecoder::new(
+            CountingEncoder(calls.clone()),
+            vec!["word".into()],
+            1,
+            frame_rate(),
+        )?
+        .with_strategy(bound);
+        let control = crate::ExecutionControl::without_deadline();
+        let scored = crate::strategy::OutputRequest {
+            detail: crate::ScoreDetail::TokenLogProbabilities,
+            ..crate::strategy::OutputRequest::plain()
+        };
+        assert!(
+            decoder
+                .decode_with_output(features().view(), scored, &control)
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let decoded = decoder.decode(features().view())?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(decoded.frame_labels().is_none());
+        assert_eq!(decoded.tokens().unwrap(), &[Token::new(0, 0)]);
+        assert_eq!(decoded.silence(), &[false]);
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_strategies_preserve_kernel_outputs() -> Result<(), String> {
+        let values = [0.0, 4.0, 0.0, 4.0, 0.0, 0.0, 0.0, 4.0, 0.0];
+        let control = crate::ExecutionControl::without_deadline();
+        for mode in [
+            crate::DecodingMode::Greedy,
+            crate::DecodingMode::Beam {
+                width: std::num::NonZeroUsize::new(3).unwrap(),
+            },
+        ] {
+            for detail in [
+                crate::ScoreDetail::None,
+                crate::ScoreDetail::TokenLogProbabilities,
+            ] {
+                let expected = decode_ctc(
+                    mode,
+                    &values,
+                    3,
+                    3,
+                    2,
+                    CtcSilencePolicy::BlankOnly,
+                    detail,
+                    &control,
+                )?;
+                let input = crate::strategy::CtcInput::new(
+                    crate::strategy::Rows::new(&values, 3, 3)?,
+                    2,
+                    CtcSilencePolicy::BlankOnly,
+                    detail,
+                    &control,
+                )?;
+                let actual = builtin_strategy(mode).search(input)?;
+                assert_eq!(actual.tokens, expected.0);
+                assert_eq!(actual.silence, Some(expected.1));
+                assert_eq!(actual.labels, Some(expected.2));
+            }
+        }
+        Ok(())
     }
 
     #[test]

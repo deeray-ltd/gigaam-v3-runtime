@@ -208,6 +208,15 @@ pub(super) async fn openai_transcribe(
             );
         }
     };
+    if let Err(error) = state.admit_scores(input.segment) {
+        state.record_error();
+        return complete_early_response(
+            &state,
+            &request_id,
+            started,
+            crate::openai::ApiError::bad(error, None).response(),
+        );
+    }
     let bytes = input.audio.len();
     let model = match input.engine {
         crate::openai::Engine::Ctc => "ctc",

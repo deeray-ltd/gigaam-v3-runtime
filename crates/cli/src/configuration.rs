@@ -38,14 +38,15 @@ pub(crate) enum TraceMode {
 
 pub(crate) fn decoding(
     request: &RuntimeRequest,
-) -> Result<gigaam_recognition::DecodingMode, String> {
+) -> Result<gigaam_recognition::strategy::DecodingRequest, String> {
     let mode = process_env("ASR_DECODING")?;
     let width = process_env("ASR_BEAM_WIDTH")?;
-    gigaam_recognition::DecodingMode::resolve(
+    gigaam_recognition::strategy::DecodingRequest::resolve(
         request.decoding.as_deref(),
         mode.as_deref(),
         request.beam_width.as_deref(),
         width.as_deref(),
+        &request.decoding_params,
     )
 }
 

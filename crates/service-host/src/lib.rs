@@ -67,10 +67,28 @@ pub use context::{
 
 /// Runs the service with the API and VAD implementations linked by its executable.
 pub fn run_with_registries(vad: gigaam_recognition::VadRegistry, apis: &ApiRegistry) {
-    lifecycle::run_process(vad, apis, |parameters, metrics, telemetry, adapter| {
-        ServiceApplication::assemble_prepared(parameters, metrics, telemetry, adapter)
-            .map(ServiceApplication::into_process_parts)
-    });
+    run_with_strategy_registries(
+        vad,
+        apis,
+        gigaam_recognition::strategy::StrategyRegistry::with_builtins(),
+    );
+}
+
+/// Runs with the linked API, VAD and decoding strategy providers.
+pub fn run_with_strategy_registries(
+    vad: gigaam_recognition::VadRegistry,
+    apis: &ApiRegistry,
+    strategies: gigaam_recognition::strategy::StrategyRegistry,
+) {
+    lifecycle::run_process(
+        vad,
+        apis,
+        strategies,
+        |parameters, metrics, telemetry, adapter| {
+            ServiceApplication::assemble_prepared(parameters, metrics, telemetry, adapter)
+                .map(ServiceApplication::into_process_parts)
+        },
+    );
 }
 
 /// The facade-owned dynamic gauge reader deliberately samples runtime truth only at scrape time.

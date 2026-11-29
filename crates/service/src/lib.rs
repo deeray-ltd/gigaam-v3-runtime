@@ -6,7 +6,7 @@
 
 use gigaam_api_native::NativeApi;
 use gigaam_api_openai::OpenAiApi;
-use gigaam_service_host::{ApiRegistry, run_with_registries};
+use gigaam_service_host::{ApiRegistry, run_with_strategy_registries};
 
 pub use gigaam_service_host::{
     RequestBodyLimit, ServiceAdmission, ServiceApplicationParameters, ServiceCapabilities,
@@ -51,8 +51,27 @@ pub fn run_process() {
 
 /// Runs the stock API families with the VAD providers linked by the embedding process.
 pub fn run_with_vad_registry(vad: gigaam_recognition::VadRegistry) {
+    run_with_vad_and_strategy_registries(
+        vad,
+        gigaam_recognition::strategy::StrategyRegistry::with_builtins(),
+    );
+}
+
+/// Runs stock APIs and VAD with linked decoding strategies.
+pub fn run_with_strategy_registry(strategies: gigaam_recognition::strategy::StrategyRegistry) {
+    run_with_vad_and_strategy_registries(
+        gigaam_recognition::VadRegistry::with_silero(),
+        strategies,
+    );
+}
+
+/// Runs stock APIs with linked VAD and decoding strategies.
+pub fn run_with_vad_and_strategy_registries(
+    vad: gigaam_recognition::VadRegistry,
+    strategies: gigaam_recognition::strategy::StrategyRegistry,
+) {
     match stock_apis() {
-        Ok(apis) => run_with_registries(vad, &apis),
+        Ok(apis) => run_with_strategy_registries(vad, &apis, strategies),
         Err(error) => {
             eprintln!("error: {error}");
             std::process::exit(1);

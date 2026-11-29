@@ -16,6 +16,7 @@ use crate::ort_assignment::CudaAssignmentEvidence;
 use crate::ort_encoder::OrtEncoder;
 use crate::ort_rnnt::RnntDecoder;
 use crate::provider::ProviderPlan;
+use crate::strategy::{DecodingRequest, PreparedSelection, StrategyDescriptor, StrategyRegistry};
 use gigaam_audio::FeatureMatrixView;
 use gigaam_model_package::{EncoderPrecision, ModelFamily, ModelPackage, VariantPackage};
 
@@ -51,7 +52,10 @@ pub struct RnntBeamSelection {
 
 /// A concrete selected recognizer. Process adapters choose this once and keep its provider plan
 /// outside the decoder interface.
-pub struct DirectRecognizer(Implementation);
+pub struct DirectRecognizer {
+    implementation: Implementation,
+    strategy: Option<StrategyDescriptor>,
+}
 
 enum Implementation {
     Ctc {
@@ -113,11 +117,14 @@ impl DirectRecognizer {
     ) -> Result<Self, String> {
         let encoder = OrtEncoder::ctc(pack, runtime, plan, precision)?;
         let assignment_evidence = encoder.assignment_evidence().cloned();
-        Ok(Self(Implementation::Ctc {
-            decoder: Box::new(CtcDecoder::from_pack(pack, encoder)?),
-            precision,
-            assignment_evidence,
-        }))
+        Ok(Self {
+            implementation: Implementation::Ctc {
+                decoder: Box::new(CtcDecoder::from_pack(pack, encoder)?),
+                precision,
+                assignment_evidence,
+            },
+            strategy: None,
+        })
     }
 
     pub fn rnnt(
@@ -126,9 +133,15 @@ impl DirectRecognizer {
         plan: &ProviderPlan,
         precision: EncoderPrecision,
     ) -> Result<Self, String> {
-        Ok(Self(Implementation::Rnnt(Box::new(
-            RnntDecoder::from_pack(pack, (runtime, plan), precision, false)?,
-        ))))
+        Ok(Self {
+            implementation: Implementation::Rnnt(Box::new(RnntDecoder::from_pack(
+                pack,
+                (runtime, plan),
+                precision,
+                false,
+            )?)),
+            strategy: None,
+        })
     }
 
     /// Opens a recognizer with the selected precision for all RNN-T neural roles.
@@ -146,9 +159,15 @@ impl DirectRecognizer {
                 } else {
                     EncoderPrecision::Fp16
                 };
-                Ok(Self(Implementation::Rnnt(Box::new(
-                    RnntDecoder::from_pack(pack, (runtime, plan), precision, true)?,
-                ))))
+                Ok(Self {
+                    implementation: Implementation::Rnnt(Box::new(RnntDecoder::from_pack(
+                        pack,
+                        (runtime, plan),
+                        precision,
+                        true,
+                    )?)),
+                    strategy: None,
+                })
             }
         }
     }
@@ -158,31 +177,17 @@ impl DirectRecognizer {
         pack: &VariantPackage,
         runtime: &NativeRuntime,
         plan: &ProviderPlan,
-        selection: VariantPrecision,
+        precision: VariantPrecision,
     ) -> Result<Self, String> {
-        let precision = selection.encoder;
-        let full_rnnt_fp16 = selection.rnnt_heads_fp16;
-        match pack.variant().family() {
-            ModelFamily::Ctc => {
-                if full_rnnt_fp16 {
-                    return Err("RNN-T head precision is invalid for CTC".into());
-                }
-                // Validate tokenizer capability before native session construction.
-                let projector = crate::TokenTextProjector::new(
-                    pack.load_tokenizer().map_err(|error| error.to_string())?,
-                )?;
-                let encoder = OrtEncoder::variant(pack, runtime, plan, precision)?;
-                let assignment_evidence = encoder.assignment_evidence().cloned();
-                Ok(Self(Implementation::Ctc {
-                    decoder: Box::new(CtcDecoder::from_variant(pack, encoder, projector)?),
-                    precision,
-                    assignment_evidence,
-                }))
-            }
-            ModelFamily::Rnnt => Ok(Self(Implementation::Rnnt(Box::new(
-                RnntDecoder::from_variant(pack, (runtime, plan), precision, full_rnnt_fp16)?,
-            )))),
-        }
+        Self::variant_with_mode(
+            pack,
+            runtime,
+            plan,
+            VariantDecodeSelection {
+                precision,
+                mode: crate::DecodingMode::Greedy,
+            },
+        )
     }
 
     pub fn variant_with_mode(
@@ -191,67 +196,94 @@ impl DirectRecognizer {
         plan: &ProviderPlan,
         selection: VariantDecodeSelection,
     ) -> Result<Self, String> {
-        validate_variant_mode(pack, selection.mode)?;
-        match (pack.variant().family(), selection.mode) {
-            (_, crate::DecodingMode::Greedy) => {
-                Self::variant(pack, runtime, plan, selection.precision)
-            }
-            (ModelFamily::Rnnt, crate::DecodingMode::Beam { width }) => Self::variant_rnnt_beam(
-                pack,
-                runtime,
-                plan,
-                RnntBeamSelection {
-                    precision: selection.precision,
-                    width: width.get(),
-                },
-            ),
-            (ModelFamily::Ctc, crate::DecodingMode::Beam { .. }) => {
-                if selection.precision.rnnt_heads_fp16 {
+        let prepared = StrategyRegistry::with_builtins()
+            .prepare(pack, &DecodingRequest::builtin(selection.mode))?;
+        Self::variant_with_strategy(pack, runtime, plan, selection.precision, &prepared)
+    }
+
+    /// Creates an independent recognizer from a process-prepared search strategy.
+    pub fn variant_with_strategy(
+        pack: &VariantPackage,
+        runtime: &NativeRuntime,
+        plan: &ProviderPlan,
+        selection: VariantPrecision,
+        prepared: &PreparedSelection,
+    ) -> Result<Self, String> {
+        prepared.validate_package(pack)?;
+        let strategy = prepared.create()?;
+        let precision = selection.encoder;
+        let implementation = match pack.variant().family() {
+            ModelFamily::Ctc => {
+                if selection.rnnt_heads_fp16 {
                     return Err("RNN-T head precision is invalid for CTC".into());
                 }
                 let projector = crate::TokenTextProjector::new(
                     pack.load_tokenizer().map_err(|error| error.to_string())?,
                 )?;
-                let encoder =
-                    OrtEncoder::variant(pack, runtime, plan, selection.precision.encoder)?;
+                let encoder = OrtEncoder::variant(pack, runtime, plan, precision)?;
                 let assignment_evidence = encoder.assignment_evidence().cloned();
                 let decoder =
-                    CtcDecoder::from_variant(pack, encoder, projector)?.with_mode(selection.mode);
-                Ok(Self(Implementation::Ctc {
+                    CtcDecoder::from_variant(pack, encoder, projector)?.with_strategy(strategy);
+                Implementation::Ctc {
                     decoder: Box::new(decoder),
-                    precision: selection.precision.encoder,
+                    precision,
                     assignment_evidence,
-                }))
+                }
             }
-        }
+            ModelFamily::Rnnt => {
+                let decoder = RnntDecoder::from_variant(
+                    pack,
+                    (runtime, plan),
+                    precision,
+                    selection.rnnt_heads_fp16,
+                )?
+                .with_strategy(strategy);
+                Implementation::Rnnt(Box::new(decoder))
+            }
+        };
+        Ok(Self {
+            implementation,
+            strategy: Some(prepared.descriptor().clone()),
+        })
     }
 
     /// Constructs a V3 RNN-T recognizer with an explicitly selected beam width.
-    ///
-    /// The selected package supplies the tokenizer and symbol cap. The decoder reuses its
-    /// encoder, prediction and joint sessions and returns representative token scores and
-    /// emission frames. Beam width one is not guaranteed to match greedy decoding. Native
-    /// calls may finish after cooperative cancellation is requested.
+    /// Native calls may finish after cooperative cancellation is requested.
     pub fn variant_rnnt_beam(
         pack: &VariantPackage,
         runtime: &NativeRuntime,
         plan: &ProviderPlan,
         selection: RnntBeamSelection,
     ) -> Result<Self, String> {
-        Ok(Self(Implementation::Rnnt(Box::new(
-            RnntDecoder::from_variant_beam(pack, (runtime, plan), selection)?,
-        ))))
+        let width = std::num::NonZeroUsize::new(selection.width)
+            .ok_or("RNN-T beam width must be positive")?;
+        if pack.variant().family() != ModelFamily::Rnnt {
+            return Err("selected variant is not RNN-T".into());
+        }
+        Self::variant_with_mode(
+            pack,
+            runtime,
+            plan,
+            VariantDecodeSelection {
+                precision: selection.precision,
+                mode: crate::DecodingMode::Beam { width },
+            },
+        )
+    }
+
+    pub fn strategy_descriptor(&self) -> Option<&StrategyDescriptor> {
+        self.strategy.as_ref()
     }
 
     pub const fn encoder_precision(&self) -> EncoderPrecision {
-        match &self.0 {
+        match &self.implementation {
             Implementation::Ctc { precision, .. } => *precision,
             Implementation::Rnnt(decoder) => decoder.encoder_precision(),
         }
     }
 
     pub const fn ctc_construction_notice(&self) -> Option<CtcConstructionNotice> {
-        match &self.0 {
+        match &self.implementation {
             Implementation::Ctc { decoder, .. } => decoder.construction_notice(),
             Implementation::Rnnt(_) => None,
         }
@@ -259,7 +291,7 @@ impl DirectRecognizer {
 
     /// Returns CUDA graph-assignment evidence after the selected encoder passed startup verification.
     pub fn assignment_evidence(&self) -> Option<&CudaAssignmentEvidence> {
-        match &self.0 {
+        match &self.implementation {
             Implementation::Ctc {
                 assignment_evidence,
                 ..
@@ -270,24 +302,42 @@ impl DirectRecognizer {
 }
 
 impl WindowDecoder for DirectRecognizer {
+    fn strategy_descriptor(&self) -> Option<&StrategyDescriptor> {
+        self.strategy_descriptor()
+    }
+
     fn silence_capability(&self) -> crate::SilenceCapability {
-        match &self.0 {
+        match &self.implementation {
             Implementation::Ctc { decoder, .. } => decoder.silence_capability(),
             Implementation::Rnnt(decoder) => decoder.silence_capability(),
         }
     }
 
     fn frame_rate(&self) -> FrameRate {
-        match &self.0 {
+        match &self.implementation {
             Implementation::Ctc { decoder, .. } => decoder.frame_rate(),
             Implementation::Rnnt(decoder) => decoder.frame_rate(),
         }
     }
 
     fn decode(&mut self, features: FeatureMatrixView<'_>) -> Result<Decoded, String> {
-        match &mut self.0 {
+        match &mut self.implementation {
             Implementation::Ctc { decoder, .. } => decoder.decode(features),
             Implementation::Rnnt(decoder) => decoder.decode(features),
+        }
+    }
+
+    fn decode_with_output(
+        &mut self,
+        features: FeatureMatrixView<'_>,
+        output: crate::strategy::OutputRequest,
+        control: &crate::ExecutionControl,
+    ) -> Result<Decoded, String> {
+        match &mut self.implementation {
+            Implementation::Ctc { decoder, .. } => {
+                decoder.decode_with_output(features, output, control)
+            }
+            Implementation::Rnnt(decoder) => decoder.decode_with_output(features, output, control),
         }
     }
 
@@ -296,7 +346,7 @@ impl WindowDecoder for DirectRecognizer {
         features: FeatureMatrixView<'_>,
         detail: crate::contracts::ScoreDetail,
     ) -> Result<Decoded, String> {
-        match &mut self.0 {
+        match &mut self.implementation {
             Implementation::Ctc { decoder, .. } => decoder.decode_with_detail(features, detail),
             Implementation::Rnnt(decoder) => decoder.decode_with_detail(features, detail),
         }
@@ -307,7 +357,7 @@ impl WindowDecoder for DirectRecognizer {
         detail: crate::contracts::ScoreDetail,
         control: &crate::ExecutionControl,
     ) -> Result<Decoded, String> {
-        match &mut self.0 {
+        match &mut self.implementation {
             Implementation::Ctc { decoder, .. } => {
                 decoder.decode_in_context(features, detail, control)
             }

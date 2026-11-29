@@ -40,6 +40,30 @@ impl<'a> CtcBeamInput<'a> {
         vocabulary: usize,
         options: CtcBeamOptions,
     ) -> Result<Self, String> {
+        Self::checked(scores, frames, vocabulary, options, false)
+    }
+
+    // CtcInput already established row geometry and finite values for any encoder.
+    pub(crate) fn from_validated(
+        input: &crate::strategy::CtcInput<'a>,
+        options: CtcBeamOptions,
+    ) -> Result<Self, String> {
+        Self::checked(
+            input.rows().values(),
+            input.rows().len(),
+            input.rows().width(),
+            options,
+            true,
+        )
+    }
+
+    fn checked(
+        scores: &'a [f32],
+        frames: usize,
+        vocabulary: usize,
+        options: CtcBeamOptions,
+        validated: bool,
+    ) -> Result<Self, String> {
         let CtcBeamOptions {
             blank,
             width,
@@ -51,7 +75,7 @@ impl<'a> CtcBeamInput<'a> {
         let count = frames
             .checked_mul(vocabulary)
             .ok_or("CTC matrix dimensions overflow")?;
-        if scores.len() != count || scores.iter().any(|x| !x.is_finite()) {
+        if scores.len() != count || (!validated && scores.iter().any(|x| !x.is_finite())) {
             return Err("invalid CTC score matrix".into());
         }
         width

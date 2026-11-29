@@ -6,6 +6,9 @@ All notable changes are recorded here. Pre-1.0 releases do not promise a stable 
 
 ### Added
 
+- Build-time registration and process selection of family-specific CTC and RNN-T decoding
+  strategies, with strategy parameters and capability checks. CTC evidence V4 records the
+  effective selection and parameters for registered strategies.
 - Optional OpenAI-compatible batch transcription and model-list routes with JSON, text,
   and verbose output, local model identifiers, Russian language declaration, and the
   existing batch VAD controls. `ASR_API_MODE` selects the native or OpenAI API.

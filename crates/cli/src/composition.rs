@@ -46,16 +46,20 @@ impl Package {
             Self::Variant(pack) => pack.vocabulary(),
         }
     }
-    pub(crate) fn require_mode(
+    pub(crate) fn prepare(
         &self,
-        mode: gigaam_recognition::DecodingMode,
-    ) -> Result<(), String> {
+        registry: &gigaam_recognition::strategy::StrategyRegistry,
+        request: &gigaam_recognition::strategy::DecodingRequest,
+    ) -> Result<Selection, String> {
         match self {
-            Self::Legacy(_) if mode != gigaam_recognition::DecodingMode::Greedy => {
-                Err("beam decoding requires a V3 package".into())
+            Self::Legacy(_) => {
+                let mode = request.legacy_mode()?;
+                if mode != gigaam_recognition::DecodingMode::Greedy {
+                    return Err("beam decoding requires a V3 package".into());
+                }
+                Ok(Selection::Legacy(mode))
             }
-            Self::Legacy(_) => Ok(()),
-            Self::Variant(pack) => gigaam_recognition::validate_variant_mode(pack, mode),
+            Self::Variant(pack) => registry.prepare(pack, request).map(Selection::Registered),
         }
     }
     pub(crate) fn require_ctc(&self) -> Result<(), String> {
@@ -162,16 +166,30 @@ pub(crate) fn resample_to(
     resample_audio(audio, sample_rate)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CtcSelection {
-    pub precision: EncoderPrecision,
-    pub mode: gigaam_recognition::DecodingMode,
+pub(crate) enum Selection {
+    Legacy(gigaam_recognition::DecodingMode),
+    Registered(gigaam_recognition::strategy::PreparedSelection),
 }
-#[derive(Clone, Copy)]
-pub(crate) struct RnntSelection {
+impl Selection {
+    pub(crate) fn admit(
+        &self,
+        request: gigaam_recognition::strategy::OutputRequest,
+    ) -> Result<(), String> {
+        match self {
+            Self::Legacy(_) => Ok(()),
+            Self::Registered(selection) => selection.descriptor().admit(request),
+        }
+    }
+}
+
+pub(crate) struct CtcSelection<'a> {
+    pub precision: EncoderPrecision,
+    pub strategy: &'a Selection,
+}
+pub(crate) struct RnntSelection<'a> {
     pub precision: EncoderPrecision,
     pub heads: Option<gigaam_recognition::RnntPrecisionSelection>,
-    pub mode: gigaam_recognition::DecodingMode,
+    pub strategy: &'a Selection,
 }
 
 /// Builds one exact direct CTC recognizer for the selected provider and precision.
@@ -179,11 +197,19 @@ pub(crate) fn ctc_recognizer(
     package: &Package,
     runtime: &RuntimeConfig,
     native: &NativeRuntime,
-    selection: CtcSelection,
+    selection: CtcSelection<'_>,
 ) -> Result<DirectRecognizer, String> {
-    let CtcSelection { precision, mode } = selection;
+    let CtcSelection {
+        precision,
+        strategy,
+    } = selection;
     match package {
-        Package::Legacy(pack) if mode == gigaam_recognition::DecodingMode::Greedy => {
+        Package::Legacy(pack)
+            if matches!(
+                strategy,
+                Selection::Legacy(gigaam_recognition::DecodingMode::Greedy)
+            ) =>
+        {
             DirectRecognizer::ctc(pack, native, runtime.plan(), precision)
         }
         Package::Legacy(_) => Err("beam decoding requires a V3 package".into()),
@@ -191,17 +217,18 @@ pub(crate) fn ctc_recognizer(
             if pack.variant().family() != gigaam_model_package::ModelFamily::Ctc {
                 return Err("command requires a CTC variant".into());
             }
-            DirectRecognizer::variant_with_mode(
+            let Selection::Registered(prepared) = strategy else {
+                return Err("strategy/package mismatch".into());
+            };
+            DirectRecognizer::variant_with_strategy(
                 pack,
                 native,
                 runtime.plan(),
-                gigaam_recognition::VariantDecodeSelection {
-                    precision: gigaam_recognition::VariantPrecision {
-                        encoder: precision,
-                        rnnt_heads_fp16: false,
-                    },
-                    mode,
+                gigaam_recognition::VariantPrecision {
+                    encoder: precision,
+                    rnnt_heads_fp16: false,
                 },
+                prepared,
             )
         }
     }
@@ -211,21 +238,28 @@ pub(crate) fn ctc_recognizer(
 pub(crate) fn rnnt_recognizer(
     package: &Package,
     context: (&RuntimeConfig, &NativeRuntime),
-    selection: RnntSelection,
+    selection: RnntSelection<'_>,
 ) -> Result<DirectRecognizer, String> {
     let (runtime, native) = context;
     let RnntSelection {
         precision,
         heads,
-        mode,
+        strategy,
     } = selection;
     match package {
-        Package::Legacy(pack) if mode == gigaam_recognition::DecodingMode::Greedy => match heads {
-            Some(selection) => {
-                DirectRecognizer::rnnt_with_precision(pack, native, runtime.plan(), selection)
+        Package::Legacy(pack)
+            if matches!(
+                strategy,
+                Selection::Legacy(gigaam_recognition::DecodingMode::Greedy)
+            ) =>
+        {
+            match heads {
+                Some(selection) => {
+                    DirectRecognizer::rnnt_with_precision(pack, native, runtime.plan(), selection)
+                }
+                None => DirectRecognizer::rnnt(pack, native, runtime.plan(), precision),
             }
-            None => DirectRecognizer::rnnt(pack, native, runtime.plan(), precision),
-        },
+        }
         Package::Legacy(_) => Err("beam decoding requires a V3 package".into()),
         Package::Variant(pack) => {
             if pack.variant().family() != gigaam_model_package::ModelFamily::Rnnt {
@@ -240,17 +274,18 @@ pub(crate) fn rnnt_recognizer(
                 }
                 None => (precision, false),
             };
-            DirectRecognizer::variant_with_mode(
+            let Selection::Registered(prepared) = strategy else {
+                return Err("strategy/package mismatch".into());
+            };
+            DirectRecognizer::variant_with_strategy(
                 pack,
                 native,
                 runtime.plan(),
-                gigaam_recognition::VariantDecodeSelection {
-                    precision: gigaam_recognition::VariantPrecision {
-                        encoder,
-                        rnnt_heads_fp16,
-                    },
-                    mode,
+                gigaam_recognition::VariantPrecision {
+                    encoder,
+                    rnnt_heads_fp16,
                 },
+                prepared,
             )
         }
     }
@@ -298,7 +333,7 @@ pub(crate) struct DialogStreamFactory<'a> {
     plan: &'a ProviderPlan,
     native: &'a NativeRuntime,
     frontend: Arc<FrontendProcessor>,
-    selection: CtcSelection,
+    selection: CtcSelection<'a>,
     vad_provider: &'a SelectedVadProvider,
 }
 
@@ -308,7 +343,7 @@ impl<'a> DialogStreamFactory<'a> {
         package: &'a Package,
         context: (&'a RuntimeConfig, &'a NativeRuntime),
         frontend: Arc<FrontendProcessor>,
-        selection: CtcSelection,
+        selection: CtcSelection<'a>,
         vad_provider: &'a SelectedVadProvider,
     ) -> Self {
         let (runtime, native) = context;
@@ -334,23 +369,29 @@ impl StreamChannelFactory for DialogStreamFactory<'_> {
     ) -> Result<StreamSetup<Self::Decoder, Self::Detector>, String> {
         let decoder = match self.package {
             Package::Legacy(pack)
-                if self.selection.mode == gigaam_recognition::DecodingMode::Greedy =>
+                if matches!(
+                    self.selection.strategy,
+                    Selection::Legacy(gigaam_recognition::DecodingMode::Greedy)
+                ) =>
             {
                 DirectRecognizer::ctc(pack, self.native, self.plan, self.selection.precision)
             }
             Package::Legacy(_) => Err("beam decoding requires a V3 package".into()),
-            Package::Variant(pack) => DirectRecognizer::variant_with_mode(
-                pack,
-                self.native,
-                self.plan,
-                gigaam_recognition::VariantDecodeSelection {
-                    precision: gigaam_recognition::VariantPrecision {
+            Package::Variant(pack) => {
+                let Selection::Registered(prepared) = self.selection.strategy else {
+                    return Err("strategy/package mismatch".into());
+                };
+                DirectRecognizer::variant_with_strategy(
+                    pack,
+                    self.native,
+                    self.plan,
+                    gigaam_recognition::VariantPrecision {
                         encoder: self.selection.precision,
                         rnnt_heads_fp16: false,
                     },
-                    mode: self.selection.mode,
-                },
-            ),
+                    prepared,
+                )
+            }
         }
         .map_err(|error| format!("decoder: {error}"))?;
         eprintln!(
