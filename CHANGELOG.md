@@ -6,6 +6,10 @@ All notable changes are recorded here. Pre-1.0 releases do not promise a stable 
 
 ### Added
 
+- Bounded working memory for the CLI and HTTP batch file paths. Container readers limit
+  live track, metadata, and packet state and preserve source positions and decoded audio.
+  File reads observe request cancellation. The scratch quota covers format state,
+  intermediate files, and completed responses.
 - Build-time registration and process selection of family-specific CTC and RNN-T decoding
   strategies, with strategy parameters and capability checks. CTC evidence V4 records the
   effective selection and parameters for registered strategies.

@@ -9,19 +9,27 @@
 
 //! Feature-gated container codecs, including exact Opus reference-clock trimming.
 
-use gigaam_audio::{DecodedAudio, EncodedAudio, FileDecoder};
-
-use gigaam_audio::{AudioMetadata, ChannelAudio, ChannelCount, SampleRate, resample_audio};
+use gigaam_audio::{
+    AudioContext, AudioError, AudioMetadata, ChannelAudio, ChannelCount, DecodedAudio,
+    EncodedAudio, FileDecoder, SampleRate, resample_audio,
+};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use symphonia::core::{
+    audio::GenericAudioBufferRef,
     codecs::audio::{
-        AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO, well_known::CODEC_ID_OPUS,
+        AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO,
+        well_known::{CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS},
     },
     errors::Error as SymphoniaError,
     formats::probe::Hint,
-    formats::{FormatOptions, FormatReader},
-    io::{MediaSource, MediaSourceStream},
-    meta::MetadataOptions,
+    formats::{
+        FormatOptions, FormatReader,
+        well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV},
+    },
+    io::{FinitePacketInput, MediaSource, MediaSourceStream},
+    meta::{MetadataOptions, well_known::METADATA_ID_ID3V2},
+    packet::{Packet, PacketInfo, PacketVisitor},
+    units::Duration,
 };
 
 /// Opus decoded PCM and pre-skip use this fixed RFC reference clock.
@@ -99,15 +107,26 @@ struct CodecReader {
     metadata: Option<AudioMetadata>,
     samples: Vec<f32>,
     offset: usize,
+    context: Option<AudioContext>,
+    ranged_packets: bool,
 }
 
 impl CodecReader {
     fn open(
-        mut input: impl Read + Seek + Send + Sync + 'static,
+        input: impl Read + Seek + Send + Sync + 'static,
         format_hint: Option<&str>,
     ) -> Result<Self, String> {
+        Self::open_context(input, format_hint, None).map_err(|error| error.to_string())
+    }
+
+    fn open_context(
+        input: impl Read + Seek + Send + Sync + 'static,
+        format_hint: Option<&str>,
+        context: Option<AudioContext>,
+    ) -> Result<Self, AudioError> {
+        let mut input = input;
         let length = input.seek(SeekFrom::End(0)).map_err(audio_io)?;
-        let audio_offset = crate::id3v2::audio_offset(&mut input, length)?;
+        let audio_offset = crate::id3v2::audio_offset(&mut input, length).map_err(id3_io)?;
         input.rewind().map_err(audio_io)?;
         let mut source = MediaSourceStream::new(
             Box::new(SeekableSource { input, length }),
@@ -120,41 +139,78 @@ impl CodecReader {
         if let Some(extension) = format_hint {
             hint.with_extension(extension);
         }
-        let format = crate::batch_probe::BATCH_PROBE
-            .probe(
+        let probe = &*crate::batch_probe::BATCH_PROBE;
+        let options = FormatOptions::default();
+        let metadata_options = MetadataOptions::default();
+        let format = if let Some(context) = &context {
+            let result = probe.probe_with(
                 &hint,
                 source,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|error| format!("audio format is not recognized: {error}"))?;
+                options,
+                metadata_options,
+                |info, factory, source, options| {
+                    context.checkpoint().map_err(AudioError::into_io)?;
+                    crate::batch_probe::open_batch_format(info, factory, source, options, context)
+                },
+                |info, source| {
+                    context.checkpoint().map_err(AudioError::into_io)?;
+                    if info.metadata == METADATA_ID_ID3V2 {
+                        crate::id3v2::skip_tag(source, length)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+            );
+            if result.is_ok() {
+                context.checkpoint()?;
+            }
+            result
+        } else {
+            probe.probe(&hint, source, options, metadata_options)
+        }
+        .map_err(|error| codec_error("audio format is not recognized", error))?;
         let (track, parameters) = format
             .tracks()
             .iter()
             .filter_map(|track| Some((track, track.codec_params.as_ref()?.audio()?)))
             .find(|(_, parameters)| parameters.codec != CODEC_ID_NULL_AUDIO)
-            .ok_or_else(|| "audio input has no decodable track".to_owned())?;
+            .ok_or_else(|| AudioError::Input("audio input has no decodable track".into()))?;
         let track_id = track.id;
+        let ranged_packets = context.is_some()
+            && matches!(
+                format.format_info().format,
+                FORMAT_ID_MKV | FORMAT_ID_ISOMP4
+            )
+            && matches!(
+                parameters.codec,
+                CODEC_ID_AAC | CODEC_ID_FLAC | CODEC_ID_MP3
+            );
         let (metadata, decoder) = if parameters.codec == CODEC_ID_OPUS {
             let channels = parameters
                 .channels
                 .as_ref()
-                .map(|channels| ChannelCount::new(channels.count()))
+                .map(|channels| ChannelCount::new(channels.count()).map_err(AudioError::Input))
                 .transpose()?
-                .ok_or_else(|| "Opus track channel layout is unknown".to_owned())?;
+                .ok_or_else(|| AudioError::Input("Opus track channel layout is unknown".into()))?;
             let pre_skip_frames = track
                 .delay
-                .ok_or_else(|| "Opus track does not declare its required pre-skip".to_owned())
+                .ok_or_else(|| {
+                    AudioError::Input("Opus track does not declare its required pre-skip".into())
+                })
                 .and_then(|delay| {
-                    usize::try_from(delay)
-                        .map_err(|_| "Opus declared pre-skip does not fit usize".to_owned())
+                    usize::try_from(delay).map_err(|_| {
+                        AudioError::Input("Opus declared pre-skip does not fit usize".into())
+                    })
                 })?;
-            let rate = SampleRate::new(OPUS_REFERENCE_SAMPLE_RATE_HZ)?;
+            let rate = SampleRate::new(OPUS_REFERENCE_SAMPLE_RATE_HZ).map_err(AudioError::Input)?;
             let decoder = opus_decoder::OpusDecoder::new(rate.hertz(), channels.get())
-                .map_err(|error| format!("Opus decoder: {error:?}"))?;
+                .map_err(|error| AudioError::Input(format!("Opus decoder: {error:?}")))?;
             let buffer_length = OPUS_MAX_SAMPLES_PER_CHANNEL_PER_PACKET
                 .checked_mul(channels.get())
-                .ok_or_else(|| "Opus decoder buffer length overflows usize".to_owned())?;
+                .ok_or_else(|| {
+                    AudioError::Input("Opus decoder buffer length overflows usize".into())
+                })?;
             (
                 Some(AudioMetadata::new(rate, channels)),
                 PacketDecoder::Opus(Box::new(OpusPackets {
@@ -169,7 +225,9 @@ impl CodecReader {
                 format.format_info().format,
                 symphonia::core::formats::well_known::FORMAT_ID_MKV
                     | symphonia::core::formats::well_known::FORMAT_ID_ISOMP4
-            ) && crate::pcm_geometry::PcmFrameGeometry::from_params(parameters)?.is_some()
+            ) && crate::pcm_geometry::PcmFrameGeometry::from_params(parameters)
+                .map_err(AudioError::Input)?
+                .is_some()
             {
                 let bound = u64::try_from(crate::batch_probe::BATCH_PCM_MAX_FRAMES)
                     .expect("PCM chunk bound fits u64");
@@ -179,7 +237,7 @@ impl CodecReader {
             }
             let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(&decoder_parameters, &AudioDecoderOptions::default())
-                .map_err(|error| format!("audio codec: {error}"))?;
+                .map_err(|error| codec_error("audio codec", error))?;
             (None, PacketDecoder::Standard(decoder))
         };
         let mut reader = Self {
@@ -189,9 +247,13 @@ impl CodecReader {
             metadata,
             samples: Vec::new(),
             offset: 0,
+            context,
+            ranged_packets,
         };
         if !reader.read_packet()? {
-            return Err("audio input produced no decoded samples".into());
+            return Err(AudioError::Input(
+                "audio input produced no decoded samples".into(),
+            ));
         }
         Ok(reader)
     }
@@ -205,7 +267,7 @@ impl CodecReader {
         matches!(self.decoder, PacketDecoder::Opus(_))
     }
 
-    fn next_audio(&mut self, max_frames: usize) -> Result<Option<DecodedAudio>, String> {
+    fn next_audio(&mut self, max_frames: usize) -> Result<Option<DecodedAudio>, AudioError> {
         if self.offset == self.samples.len() && !self.read_packet()? {
             return Ok(None);
         }
@@ -213,78 +275,70 @@ impl CodecReader {
         let channels = metadata.channel_count().get();
         let frames = ((self.samples.len() - self.offset) / channels).min(max_frames);
         let end = self.offset + frames * channels;
-        let result = deinterleave(&self.samples[self.offset..end], metadata)?;
+        let result =
+            deinterleave(&self.samples[self.offset..end], metadata).map_err(AudioError::Input)?;
         self.offset = end;
         Ok(Some(result))
     }
 
-    fn read_packet(&mut self) -> Result<bool, String> {
+    fn read_packet(&mut self) -> Result<bool, AudioError> {
         self.samples.clear();
         self.offset = 0;
         loop {
-            let mut packet = match self.format.next_packet() {
-                Ok(Some(packet)) if packet.track_id == self.track_id => packet,
-                Ok(Some(_)) => continue,
-                Ok(None) => {
-                    if let PacketDecoder::Opus(opus) = &self.decoder
-                        && opus.pending_skip != 0
-                    {
-                        return Err(
-                            "Opus declared pre-skip exceeds the decoded audio duration".into()
-                        );
-                    }
-                    return Ok(false);
-                }
-                Err(SymphoniaError::ResetRequired) => return Err(configuration_change()),
-                Err(error) => return Err(format!("audio demux: {error}")),
-            };
+            if let Some(context) = &self.context {
+                context.checkpoint()?;
+            }
             match &mut self.decoder {
-                PacketDecoder::Opus(opus) => {
-                    let channels = self
-                        .metadata
-                        .expect("Opus carries validated source metadata before decoding")
-                        .channel_count()
-                        .get();
-                    let frames = opus
-                        .decoder
-                        .decode_float(&packet.data, &mut opus.scratch, false)
-                        .map_err(|error| format!("Opus decode: {error:?}"))?;
-                    let skip = opus.pending_skip.min(frames);
-                    opus.pending_skip -= skip;
-                    let count = frames
-                        .checked_mul(channels)
-                        .ok_or_else(|| "Opus decoded frame count overflows usize".to_owned())?;
-                    let decoded = opus.scratch.get(skip * channels..count).ok_or_else(|| {
-                        "Opus decoder returned more frames than its fixed buffer permits".to_owned()
-                    })?;
-                    self.samples.extend_from_slice(decoded);
-                }
                 PacketDecoder::Standard(decoder) => {
-                    // The previous decoder disabled gapless trimming. Retain
-                    // its output sample clock for these container comparisons.
-                    packet.dur = packet
-                        .dur
-                        .checked_add(packet.trim_start)
-                        .and_then(|duration| duration.checked_add(packet.trim_end))
-                        .ok_or_else(|| "decoded packet duration overflows".to_owned())?;
-                    packet.trim_start = symphonia::core::units::Duration::ZERO;
-                    packet.trim_end = symphonia::core::units::Duration::ZERO;
-                    let audio = match decoder.decode(&packet) {
-                        Ok(audio) => audio,
-                        Err(SymphoniaError::DecodeError(_)) => continue,
-                        Err(SymphoniaError::ResetRequired) => return Err(configuration_change()),
-                        Err(error) => return Err(format!("audio decode: {error}")),
+                    let mut visitor = DecodePacket {
+                        track_id: self.track_id,
+                        decoder: decoder.as_mut(),
+                        outcome: Ok(false),
                     };
-                    let spec = audio.spec();
-                    let metadata = AudioMetadata::new(
-                        SampleRate::new(spec.rate())?,
-                        ChannelCount::new(spec.channels().count())?,
-                    );
-                    if self.metadata.is_some_and(|known| known != metadata) {
-                        return Err(configuration_change());
+                    let packet = if self.ranged_packets {
+                        self.format.next_packet_with(&mut visitor)
+                    } else {
+                        match self.format.next_packet() {
+                            Ok(Some(packet)) => visitor.visit_owned(packet).map(|()| true),
+                            Ok(None) => Ok(false),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    let packet = packet.map_err(|error| codec_error("audio demux", error))?;
+                    if let Some(context) = &self.context {
+                        context.checkpoint()?;
                     }
-                    self.metadata = Some(metadata);
-                    audio.copy_to_vec_interleaved(&mut self.samples);
+                    if !packet {
+                        return Ok(false);
+                    }
+                    if visitor.outcome? {
+                        copy_samples(
+                            decoder.last_decoded(),
+                            &mut self.metadata,
+                            &mut self.samples,
+                        )?;
+                    }
+                }
+                PacketDecoder::Opus(opus) => {
+                    let packet = self
+                        .format
+                        .next_packet()
+                        .map_err(|error| codec_error("audio demux", error))?;
+                    if let Some(context) = &self.context {
+                        context.checkpoint()?;
+                    }
+                    let Some(packet) = packet else {
+                        if opus.pending_skip != 0 {
+                            return Err(AudioError::Input(
+                                "Opus declared pre-skip exceeds the decoded audio duration".into(),
+                            ));
+                        }
+                        return Ok(false);
+                    };
+                    if packet.track_id == self.track_id {
+                        let metadata = self.metadata.expect("Opus has validated source metadata");
+                        opus.copy_packet(&packet, metadata, &mut self.samples)?;
+                    }
                 }
             }
             if !self.samples.is_empty() {
@@ -292,6 +346,106 @@ impl CodecReader {
             }
         }
     }
+}
+
+impl OpusPackets {
+    fn copy_packet(
+        &mut self,
+        packet: &Packet,
+        metadata: AudioMetadata,
+        samples: &mut Vec<f32>,
+    ) -> Result<(), AudioError> {
+        let channels = metadata.channel_count().get();
+        let frames = self
+            .decoder
+            .decode_float(&packet.data, &mut self.scratch, false)
+            .map_err(|error| AudioError::Input(format!("Opus decode: {error:?}")))?;
+        let skip = self.pending_skip.min(frames);
+        self.pending_skip -= skip;
+        let count = frames
+            .checked_mul(channels)
+            .ok_or_else(|| AudioError::Input("Opus decoded frame count overflows usize".into()))?;
+        let decoded = self.scratch.get(skip * channels..count).ok_or_else(|| {
+            AudioError::Input(
+                "Opus decoder returned more frames than its fixed buffer permits".into(),
+            )
+        })?;
+        samples.extend_from_slice(decoded);
+        Ok(())
+    }
+}
+
+/// Keeps decoder failures inside the visitor until the demuxer has finished reading the packet.
+struct DecodePacket<'a> {
+    track_id: u32,
+    decoder: &'a mut dyn AudioDecoder,
+    outcome: Result<bool, AudioError>,
+}
+
+impl PacketVisitor for DecodePacket<'_> {
+    fn visit_owned(&mut self, mut packet: Packet) -> symphonia::core::errors::Result<()> {
+        if packet.track_id == self.track_id {
+            self.outcome = without_trim(PacketInfo::from(&packet)).and_then(|info| {
+                packet.dur = info.dur;
+                packet.trim_start = info.trim_start;
+                packet.trim_end = info.trim_end;
+                decode_outcome(self.decoder.decode(&packet))
+            });
+        }
+        Ok(())
+    }
+
+    fn visit_range(
+        &mut self,
+        info: PacketInfo,
+        input: &mut dyn FinitePacketInput,
+    ) -> symphonia::core::errors::Result<()> {
+        if info.track_id == self.track_id {
+            self.outcome = without_trim(info)
+                .and_then(|info| decode_outcome(self.decoder.decode_input(info, input)));
+        }
+        Ok(())
+    }
+}
+
+fn without_trim(mut info: PacketInfo) -> Result<PacketInfo, AudioError> {
+    // The file reader preserves the sample clock of the gapless-disabled decoder.
+    info.dur = info
+        .dur
+        .checked_add(info.trim_start)
+        .and_then(|duration| duration.checked_add(info.trim_end))
+        .ok_or_else(|| AudioError::Input("decoded packet duration overflows".into()))?;
+    info.trim_start = Duration::ZERO;
+    info.trim_end = Duration::ZERO;
+    Ok(info)
+}
+
+fn decode_outcome(
+    result: symphonia::core::errors::Result<GenericAudioBufferRef<'_>>,
+) -> Result<bool, AudioError> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(SymphoniaError::DecodeError(_)) => Ok(false),
+        Err(error) => Err(codec_error("audio decode", error)),
+    }
+}
+
+fn copy_samples(
+    audio: GenericAudioBufferRef<'_>,
+    known: &mut Option<AudioMetadata>,
+    samples: &mut Vec<f32>,
+) -> Result<(), AudioError> {
+    let spec = audio.spec();
+    let metadata = AudioMetadata::new(
+        SampleRate::new(spec.rate()).map_err(AudioError::Input)?,
+        ChannelCount::new(spec.channels().count()).map_err(AudioError::Input)?,
+    );
+    if known.is_some_and(|previous| previous != metadata) {
+        return Err(configuration_change());
+    }
+    *known = Some(metadata);
+    audio.copy_to_vec_interleaved(samples);
+    Ok(())
 }
 
 /// Container file delivery on the decoded source sample clock.
@@ -309,21 +463,52 @@ impl CodecFileReader {
         })
     }
 
+    pub(crate) fn open_with_context(
+        input: impl Read + Seek + Send + Sync + 'static,
+        format_hint: Option<&str>,
+        context: AudioContext,
+    ) -> Result<Self, AudioError> {
+        Ok(Self {
+            inner: CodecReader::open_context(input, format_hint, Some(context))?,
+        })
+    }
+
     pub(crate) fn metadata(&self) -> AudioMetadata {
         self.inner.metadata()
     }
 
     pub(crate) fn next_audio(&mut self, max_frames: usize) -> Result<Option<DecodedAudio>, String> {
-        self.inner.next_audio(max_frames)
+        self.inner
+            .next_audio(max_frames)
+            .map_err(|error| error.to_string())
     }
 }
 
-fn audio_io(error: io::Error) -> String {
-    format!("audio source: {error}")
+fn audio_io(error: io::Error) -> AudioError {
+    labeled_io("audio source", error)
 }
 
-fn configuration_change() -> String {
-    "unsupported midstream track/configuration change".into()
+fn id3_io(error: io::Error) -> AudioError {
+    labeled_io("reading ID3v2 tag", error)
+}
+
+fn labeled_io(stage: &str, error: io::Error) -> AudioError {
+    match AudioError::from_input_io(error) {
+        AudioError::Input(message) => AudioError::Input(format!("{stage}: {message}")),
+        error => error,
+    }
+}
+
+fn configuration_change() -> AudioError {
+    AudioError::Input("unsupported midstream track/configuration change".into())
+}
+
+fn codec_error(stage: &str, error: SymphoniaError) -> AudioError {
+    match error {
+        SymphoniaError::IoError(error) => labeled_io(stage, error),
+        SymphoniaError::ResetRequired => configuration_change(),
+        error => AudioError::Input(format!("{stage}: {error}")),
+    }
 }
 
 pub fn decode_bytes(encoded: EncodedAudio) -> Result<DecodedAudio, String> {
@@ -348,6 +533,12 @@ impl gigaam_audio::FileChunkReader for CodecFileReader {
         max_frames: std::num::NonZeroUsize,
     ) -> Result<Option<DecodedAudio>, String> {
         CodecFileReader::next_audio(self, max_frames.get())
+    }
+    fn next_audio_typed(
+        &mut self,
+        max_frames: std::num::NonZeroUsize,
+    ) -> Result<Option<DecodedAudio>, AudioError> {
+        self.inner.next_audio(max_frames.get())
     }
 }
 

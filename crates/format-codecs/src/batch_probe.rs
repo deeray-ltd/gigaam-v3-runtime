@@ -2,14 +2,16 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 
-use std::io::{Seek, SeekFrom};
+use gigaam_audio::{AudioContext, AudioError, AudioScratch};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::LazyLock;
 use symphonia::core::{
     errors::Result,
     formats::{
         Attachment, FormatInfo, FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo,
         Track, TrackType,
-        probe::{Probe, ProbeFormatData, ProbeableFormat, Score, Scoreable},
+        probe::{FormatFactoryFn, Probe, ProbeFormatData, ProbeableFormat, Score, Scoreable},
+        well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV, FORMAT_ID_OGG},
     },
     io::{MediaSource, MediaSourceStream, ScopedStream},
     meta::{ChapterGroup, Metadata},
@@ -20,6 +22,91 @@ use symphonia::default::formats::{
 };
 
 pub(crate) const BATCH_PCM_MAX_FRAMES: usize = 8192;
+
+pub(crate) fn open_batch_format<'source>(
+    info: FormatInfo,
+    factory: FormatFactoryFn,
+    source: MediaSourceStream<'source>,
+    options: FormatOptions,
+    context: &AudioContext,
+) -> Result<Box<dyn FormatReader + 'source>> {
+    match info.format {
+        FORMAT_ID_OGG => Ok(Box::new(OggReader::try_new_batch_with_setup(
+            source,
+            options,
+            symphonia::default::codecs::VorbisDecoder::setup_prefix_len,
+        )?)),
+        FORMAT_ID_ISOMP4 => {
+            let mut reader = IsoMp4Reader::try_new_batch_with_storage(source, options, || {
+                let storage = context.create_scratch().map_err(AudioError::into_io)?;
+                Ok(Box::new(BatchScratch {
+                    storage,
+                    context: context.clone(),
+                }))
+            })?;
+            configure_iso_pcm(&mut reader)?;
+            Ok(Box::new(reader))
+        }
+        FORMAT_ID_MKV => {
+            let mut reader = MkvReader::try_new_batch_selected_audio(source, options)?;
+            configure_mkv_pcm(&mut reader)?;
+            Ok(Box::new(reader))
+        }
+        _ => factory(source, options),
+    }
+}
+
+/// Container state is charged against the existing batch scratch quota.
+struct BatchScratch {
+    storage: Box<dyn AudioScratch>,
+    context: AudioContext,
+}
+
+impl Read for BatchScratch {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.context.checkpoint().map_err(AudioError::into_io)?;
+        let count = self.storage.read(output).map_err(storage_io)?;
+        if count == 0 && !output.is_empty() {
+            return Err(
+                AudioError::Storage("container state ended within a record".into()).into_io(),
+            );
+        }
+        Ok(count)
+    }
+}
+
+impl Write for BatchScratch {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.context.checkpoint().map_err(AudioError::into_io)?;
+        let count = self.storage.write(data).map_err(storage_io)?;
+        if count == 0 && !data.is_empty() {
+            return Err(
+                AudioError::Storage("container state write made no progress".into()).into_io(),
+            );
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.context.checkpoint().map_err(AudioError::into_io)?;
+        self.storage.flush().map_err(storage_io)
+    }
+}
+
+impl Seek for BatchScratch {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.context.checkpoint().map_err(AudioError::into_io)?;
+        self.storage.seek(position).map_err(storage_io)
+    }
+}
+
+fn storage_io(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Interrupted {
+        error
+    } else {
+        AudioError::Storage(error.to_string()).into_io()
+    }
+}
 
 struct Sequential<R>(R);
 
@@ -68,9 +155,54 @@ impl<'input> ProbeableFormat<'input> for Sequential<IsoMp4Reader<'_>> {
         opts: FormatOptions,
     ) -> Result<Box<dyn FormatReader + 'input>> {
         let mut reader = IsoMp4Reader::try_new_with_table_storage(mss, opts, true)?;
-        let track = reader.first_track_known_codec(TrackType::Audio).ok_or(
-            symphonia::core::errors::Error::Unsupported("no audio track"),
+        configure_iso_pcm(&mut reader)?;
+        Ok(Box::new(reader))
+    }
+    fn probe_data() -> &'static [ProbeFormatData] {
+        IsoMp4Reader::probe_data()
+    }
+}
+
+fn configure_iso_pcm(reader: &mut IsoMp4Reader<'_>) -> Result<()> {
+    let track = reader.first_track_known_codec(TrackType::Audio).ok_or(
+        symphonia::core::errors::Error::Unsupported("no audio track"),
+    )?;
+    let id = track.id;
+    let geometry = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .map(crate::pcm_geometry::PcmFrameGeometry::from_params)
+        .transpose()
+        .map_err(|_| symphonia::core::errors::Error::DecodeError("invalid PCM geometry"))?
+        .flatten();
+    reader.select_for_batch(id)?;
+    if let Some(geometry) = geometry {
+        reader.enable_batch_pcm(
+            id,
+            geometry.frame_bytes,
+            std::num::NonZeroUsize::new(BATCH_PCM_MAX_FRAMES).expect("PCM chunk bound is nonzero"),
         )?;
+    }
+    Ok(())
+}
+
+impl<'input> ProbeableFormat<'input> for Sequential<MkvReader<'_>> {
+    fn try_probe_new(
+        mss: MediaSourceStream<'input>,
+        opts: FormatOptions,
+    ) -> Result<Box<dyn FormatReader + 'input>> {
+        let mut reader = MkvReader::try_new_batch_audio(mss, opts)?;
+        configure_mkv_pcm(&mut reader)?;
+        Ok(Box::new(reader))
+    }
+    fn probe_data() -> &'static [ProbeFormatData] {
+        MkvReader::probe_data()
+    }
+}
+
+fn configure_mkv_pcm(reader: &mut MkvReader<'_>) -> Result<()> {
+    if let Some(track) = reader.first_track_known_codec(TrackType::Audio) {
         let id = track.id;
         let geometry = track
             .codec_params
@@ -89,44 +221,8 @@ impl<'input> ProbeableFormat<'input> for Sequential<IsoMp4Reader<'_>> {
                     .expect("PCM chunk bound is nonzero"),
             )?;
         }
-        Ok(Box::new(reader))
     }
-    fn probe_data() -> &'static [ProbeFormatData] {
-        IsoMp4Reader::probe_data()
-    }
-}
-
-impl<'input> ProbeableFormat<'input> for Sequential<MkvReader<'_>> {
-    fn try_probe_new(
-        mss: MediaSourceStream<'input>,
-        opts: FormatOptions,
-    ) -> Result<Box<dyn FormatReader + 'input>> {
-        let mut reader = MkvReader::try_new_batch_audio(mss, opts)?;
-        if let Some(track) = reader.first_track_known_codec(TrackType::Audio) {
-            let id = track.id;
-            let geometry = track
-                .codec_params
-                .as_ref()
-                .and_then(|params| params.audio())
-                .map(crate::pcm_geometry::PcmFrameGeometry::from_params)
-                .transpose()
-                .map_err(|_| symphonia::core::errors::Error::DecodeError("invalid PCM geometry"))?
-                .flatten();
-            reader.select_for_batch(id)?;
-            if let Some(geometry) = geometry {
-                reader.enable_batch_pcm(
-                    id,
-                    geometry.frame_bytes,
-                    std::num::NonZeroUsize::new(BATCH_PCM_MAX_FRAMES)
-                        .expect("PCM chunk bound is nonzero"),
-                )?;
-            }
-        }
-        Ok(Box::new(reader))
-    }
-    fn probe_data() -> &'static [ProbeFormatData] {
-        MkvReader::probe_data()
-    }
+    Ok(())
 }
 
 impl<'input> ProbeableFormat<'input> for Sequential<FlacReader<'_>> {
@@ -189,3 +285,59 @@ pub(crate) static BATCH_PROBE: LazyLock<Probe> = LazyLock::new(|| {
     probe.register_format::<Sequential<MkvReader<'_>>>();
     probe
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyStorage;
+
+    impl Read for EmptyStorage {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for EmptyStorage {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for EmptyStorage {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn scratch_operations_preserve_quota_io_and_cancellation_categories() {
+        let mut scratch = BatchScratch {
+            storage: Box::new(EmptyStorage),
+            context: AudioContext::default(),
+        };
+        let mut output = [0];
+        for result in [scratch.read_exact(&mut output), scratch.write_all(&output)] {
+            let error = result.expect_err("a missing record or write failure must stop decoding");
+            assert!(matches!(
+                AudioError::from_input_io(error),
+                AudioError::Storage(_)
+            ));
+        }
+        scratch.context = AudioContext::new(
+            || Err(AudioError::Cancelled("request cancelled".into())),
+            || Ok(Box::new(EmptyStorage)),
+        );
+        let error = scratch
+            .seek(SeekFrom::Start(0))
+            .expect_err("a cancelled request must stop seeking");
+        assert!(matches!(
+            AudioError::from_input_io(error),
+            AudioError::Cancelled(_)
+        ));
+    }
+}
