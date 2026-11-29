@@ -593,6 +593,12 @@ impl Atom for VisualSampleEntry {
                     debug!("unknown visual sample entry sub-atom: {:?}.", entry_header.atom_type());
                 }
             }
+            // The batch consumer selects audio only. Parse every visual configuration
+            // for its ordinary validation and scalar updates, but do not accumulate
+            // decoder data for an unconsumed video track.
+            if it.is_selected_audio() {
+                entry.extra_data.clear();
+            }
         }
 
         Ok(entry)
@@ -766,5 +772,48 @@ impl Atom for PaspAtom {
             vert_off_n: it.read_u32()?,
             vert_off_d: it.read_u32()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod batch_visual_tests {
+    use super::*;
+    use std::io::Cursor;
+    use symphonia_core::io::MediaSourceStream;
+
+    fn parse(batch: bool, malformed_last: bool) -> Result<VisualSampleEntry> {
+        parse_mode(batch, batch, malformed_last)
+    }
+    fn parse_mode(deferred: bool, selected: bool, malformed_last: bool) -> Result<VisualSampleEntry> {
+        let mut payload = vec![0; 78];
+        for i in 0..16 {
+            let size = if malformed_last && i == 15 { 31u32 } else { 32 };
+            payload.extend(size.to_be_bytes());
+            payload.extend(b"dvcC");
+            payload.extend(vec![0; (size - 8) as usize]);
+        }
+        let mut bytes = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend(b"avc1");
+        bytes.extend(payload);
+        let len = bytes.len() as u64;
+        let input = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut it = AtomIterator::new(input, Some(len));
+        if deferred { it.use_deferred_sample_sizes(); }
+        if selected { it.select_audio_metadata(); }
+        it.next_header()?.expect("visual sample entry");
+        it.read_atom::<VisualSampleEntry>()
+    }
+
+    #[test]
+    fn batch_discards_video_data_but_validates_each_configuration() {
+        let ordinary = parse(false, false).unwrap_or_else(|_| panic!("ordinary visual parse"));
+        let batch = parse(true, false).unwrap_or_else(|_| panic!("batch visual parse"));
+        assert_eq!(ordinary.extra_data.len(), 16);
+        let legacy = parse_mode(true, false, false).unwrap_or_else(|_| panic!("legacy deferred visual parse"));
+        assert_eq!(legacy.extra_data.len(), 16);
+        assert!(batch.extra_data.is_empty());
+        assert_eq!((batch.width, batch.height, batch.codec_id),
+                   (ordinary.width, ordinary.height, ordinary.codec_id));
+        assert!(parse(true, true).is_err());
     }
 }

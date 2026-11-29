@@ -10,6 +10,6 @@ used by GigaAM v3 Runtime.
 The normalized Cargo manifest uses the published 0.6.1 packaging layout.
 The library source comes from the pinned upstream revision.
 
-The local change enables bounded AAC configuration reads in the existing
-MPEG descriptor parser. Its scope is suitable for a separate proposal to
-Symphonia.
+The local changes enable bounded AAC configuration reads and an audio batch
+prefix covering AAC configuration and FLAC STREAMINFO in the existing MPEG
+descriptor parser. Ordinary descriptor reads retain their existing behavior.

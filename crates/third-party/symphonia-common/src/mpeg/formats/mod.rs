@@ -127,6 +127,9 @@ pub fn codec_id_from_object_type_indication(obj_type: u8) -> Option<CodecId> {
     Some(codec_id)
 }
 
+#[derive(Clone, Copy)]
+enum ConfigRetention { Full, AacPrefix, BatchAudioPrefix }
+
 pub trait ObjectDescriptor: Sized {
     fn read<B: ReadBytes>(reader: &mut B, len: u64) -> Result<Self>;
 }
@@ -168,7 +171,7 @@ pub struct ESDescriptor {
 
 impl ObjectDescriptor for ESDescriptor {
     fn read<B: ReadBytes>(reader: &mut B, len: u64) -> Result<Self> {
-        Self::read_inner(reader, len, false)
+        Self::read_inner(reader, len, ConfigRetention::Full)
     }
 }
 
@@ -177,10 +180,17 @@ impl ESDescriptor {
     /// The AAC configuration contains the prefix used by that parser. Other codecs
     /// retain their full decoder-specific data.
     pub fn read_with_bounded_aac_config<B: ReadBytes>(reader: &mut B, len: u64) -> Result<Self> {
-        Self::read_inner(reader, len, true)
+        Self::read_inner(reader, len, ConfigRetention::AacPrefix)
     }
 
-    fn read_inner<B: ReadBytes>(reader: &mut B, len: u64, bound_aac_config: bool) -> Result<Self> {
+    /// Parse for an audio-only consumer whose AAC and FLAC decoders need at most
+    /// the ASC prefix and one 34-byte STREAMINFO block, respectively. The final
+    /// codec can be determined by a later sample-entry child.
+    pub fn read_with_batch_audio_prefix<B: ReadBytes>(reader: &mut B, len: u64) -> Result<Self> {
+        Self::read_inner(reader, len, ConfigRetention::BatchAudioPrefix)
+    }
+
+    fn read_inner<B: ReadBytes>(reader: &mut B, len: u64, retention: ConfigRetention) -> Result<Self> {
         // ES Descriptor is an expandable object descriptor. All reads must be scoped to the length
         // defined in the header.
         let mut scoped = ScopedStream::new(reader, len);
@@ -216,7 +226,7 @@ impl ESDescriptor {
                     dec_config = Some(DecoderConfigDescriptor::read_inner(
                         &mut scoped,
                         desc_len,
-                        bound_aac_config,
+                        retention,
                     )?);
                 }
                 ClassTag::SlConfigDescriptor => {
@@ -271,18 +281,18 @@ pub struct DecoderConfigDescriptor {
 
 impl ObjectDescriptor for DecoderConfigDescriptor {
     fn read<B: ReadBytes>(reader: &mut B, len: u64) -> Result<Self> {
-        Self::read_inner(reader, len, false)
+        Self::read_inner(reader, len, ConfigRetention::Full)
     }
 }
 
 impl DecoderConfigDescriptor {
-    fn read_inner<B: ReadBytes>(reader: &mut B, len: u64, bound_aac_config: bool) -> Result<Self> {
+    fn read_inner<B: ReadBytes>(reader: &mut B, len: u64, retention: ConfigRetention) -> Result<Self> {
         // Decoder Config Descriptor is an expandable object descriptor. All reads must be scoped to
         // the length defined in the header.
         let mut scoped = ScopedStream::new(reader, len);
 
         let object_type_indication = scoped.read_u8()?;
-        let bound_config = bound_aac_config
+        let bound_config = matches!(retention, ConfigRetention::AacPrefix)
             && codec_id_from_object_type_indication(object_type_indication)
                 == Some(CodecId::Audio(CODEC_ID_AAC));
 
@@ -307,6 +317,14 @@ impl DecoderConfigDescriptor {
             let (tag, desc_len) = read_object_descriptor_header(&mut scoped)?;
 
             match tag {
+                ClassTag::DecoderSpecificInfo if matches!(retention, ConfigRetention::BatchAudioPrefix) => {
+                    // StreamInfo::read consumes 34 bytes. The existing ASC parser
+                    // consumes at most its documented 32-byte lookahead prefix.
+                    let mut data = ScopedStream::new(&mut scoped, desc_len);
+                    let prefix = data.read_boxed_slice_exact(desc_len.min(34) as usize)?;
+                    data.ignore()?;
+                    dec_specific_config = Some(DecoderSpecificInfo { extra_data: prefix });
+                }
                 ClassTag::DecoderSpecificInfo if bound_config => {
                     let extra_data = read_audio_specific_config_prefix(&mut scoped, desc_len)?;
                     dec_specific_config = Some(DecoderSpecificInfo { extra_data });
@@ -421,6 +439,35 @@ mod tests {
         es.extend(decoder);
         es.extend([0x06, 1, 2]); // MP4 SL configuration.
         es
+    }
+
+    #[test]
+    fn batch_prefix_preserves_unknown_oti_for_later_flac_selection() -> Result<()> {
+        use crate::xiph::audio::flac::StreamInfo;
+        // A valid STREAMINFO, followed by ignored descriptor bytes. A preceding
+        // dfLa may select FLAC while this later unknown-OTI ESDS replaces its data.
+        let mut config = vec![0, 16, 0, 16, 0, 0, 0, 0, 0, 0];
+        let audio_fields = (48_000u64 << 44) | (15u64 << 36);
+        config.extend(audio_fields.to_be_bytes());
+        config.extend([0; 16]);
+        config.extend([0xa5; 40]);
+        for size in [1, 34, config.len()] {
+            let bytes = es_descriptor(0xfe, size as u8, &config[..size]);
+            let len = bytes.len() as u64;
+            let full = ESDescriptor::read(&mut BufReader::new(&bytes), len)?;
+            let bounded = ESDescriptor::read_with_batch_audio_prefix(&mut BufReader::new(&bytes), len)?;
+            let full = full.dec_config.dec_specific_info.expect("full DSI").extra_data;
+            let bounded = bounded.dec_config.dec_specific_info.expect("bounded DSI").extra_data;
+            assert_eq!(bounded.as_ref(), &full[..full.len().min(34)]);
+            let full_info = StreamInfo::read(&mut BufReader::new(&full));
+            let bounded_info = StreamInfo::read(&mut BufReader::new(&bounded));
+            assert_eq!(full_info.is_ok(), bounded_info.is_ok());
+            if let (Ok(a), Ok(b)) = (full_info, bounded_info) {
+                assert_eq!((a.sample_rate, a.bits_per_sample, a.block_len_min),
+                           (b.sample_rate, b.bits_per_sample, b.block_len_min));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -9,4 +9,7 @@ used by GigaAM v3 Runtime.
 - SHA-256 of that archive: `0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3`
 
 The archive's normalized manifest and Rust sources are included. The local
-changes add a seekable sequential read path for batch audio.
+changes add seekable sequential batch audio, source-backed track and sample
+metadata, request-scoped storage for duplicate track state, and scoped packet
+visitation. Batch parsing discards unconsumed user and video metadata while
+retaining the validation and timing state used by the audio path.
