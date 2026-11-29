@@ -14,9 +14,9 @@ locked Cargo metadata and checksum-verified local registry crate archives.
 - Selection: normal non-dev dependency edges only. Packages whose only library target
   is a procedural macro are excluded because their code is executed during compilation,
   not statically linked into `asr-serve`.
-- Registry packages: 98; the three selected closures are identical.
-- Cargo.lock SHA-256: `46b7e8f39cefdf33a365fb2ca5343d6cd186dfb49b37cf4b23ceffae01e0caff`.
-- Closure SHA-256: `526c6795da73268dfc8d5f4a2c3955c562c8435ac89079cc5caa0b75f42dd6f0`.
+- Registry packages: 94; the three selected closures are identical.
+- Cargo.lock SHA-256: `3c67a0947c6c6c45ed6b0964719322296f9477a0012ced8de6833bf6c68d208b`.
+- Closure SHA-256: `98affff2582578b22dba58653bae839836037f4cf84aa2c0c964660ad34c53b8`.
 - Project workspace code is covered by the parent `COPYING` and `COPYING.LESSER` files.
 
 ## Package records
@@ -803,50 +803,10 @@ locked Cargo metadata and checksum-verified local registry crate archives.
 - Packaged license, permission, and copyright notices:
   - `LICENSE`: `texts/c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30.txt` (SHA-256 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`).
 
-### `symphonia-bundle-flac` 0.6.1
-- License expression: `MPL-2.0`.
-- Locked crate archive SHA-256: `6405d5c34ff6f8f7ca08a4101efe66d21e180f7322ef9359900a0e55698a7892`.
-- Source archive: `https://static.crates.io/crates/symphonia-bundle-flac/symphonia-bundle-flac-0.6.1.crate`.
-- Repository declared by package metadata: `https://github.com/pdeljanov/Symphonia`.
-- Authors declared by package metadata: `Philip Deljanov <philip.deljanov@gmail.com>`.
-- MPL-2.0 terms: `https://www.mozilla.org/MPL/2.0/`; obtain the checksum-bound source archive above.
-- Packaged license, permission, and copyright notices:
-  - `LICENSE`: `texts/c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30.txt` (SHA-256 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`).
-
-### `symphonia-bundle-mp3` 0.6.1
-- License expression: `MPL-2.0`.
-- Locked crate archive SHA-256: `98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add`.
-- Source archive: `https://static.crates.io/crates/symphonia-bundle-mp3/symphonia-bundle-mp3-0.6.1.crate`.
-- Repository declared by package metadata: `https://github.com/pdeljanov/Symphonia`.
-- Authors declared by package metadata: `Philip Deljanov <philip.deljanov@gmail.com>`.
-- MPL-2.0 terms: `https://www.mozilla.org/MPL/2.0/`; obtain the checksum-bound source archive above.
-- Packaged license, permission, and copyright notices:
-  - `LICENSE`: `texts/c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30.txt` (SHA-256 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`).
-
-### `symphonia-codec-aac` 0.6.1
-- License expression: `MPL-2.0`.
-- Locked crate archive SHA-256: `f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c`.
-- Source archive: `https://static.crates.io/crates/symphonia-codec-aac/symphonia-codec-aac-0.6.1.crate`.
-- Repository declared by package metadata: `https://github.com/pdeljanov/Symphonia`.
-- Authors declared by package metadata: `Philip Deljanov <philip.deljanov@gmail.com>`; `Kostya Shishkov <kostya.shiskov@gmail.com>`.
-- MPL-2.0 terms: `https://www.mozilla.org/MPL/2.0/`; obtain the checksum-bound source archive above.
-- Packaged license, permission, and copyright notices:
-  - `LICENSE`: `texts/c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30.txt` (SHA-256 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`).
-
 ### `symphonia-codec-pcm` 0.6.1
 - License expression: `MPL-2.0`.
 - Locked crate archive SHA-256: `e04ba75686acbe43542fdd374571195f0530c0b7785ca25cc6840e9c6c4b6eea`.
 - Source archive: `https://static.crates.io/crates/symphonia-codec-pcm/symphonia-codec-pcm-0.6.1.crate`.
-- Repository declared by package metadata: `https://github.com/pdeljanov/Symphonia`.
-- Authors declared by package metadata: `Philip Deljanov <philip.deljanov@gmail.com>`.
-- MPL-2.0 terms: `https://www.mozilla.org/MPL/2.0/`; obtain the checksum-bound source archive above.
-- Packaged license, permission, and copyright notices:
-  - `LICENSE`: `texts/c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30.txt` (SHA-256 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`).
-
-### `symphonia-core` 0.6.1
-- License expression: `MPL-2.0`.
-- Locked crate archive SHA-256: `01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0`.
-- Source archive: `https://static.crates.io/crates/symphonia-core/symphonia-core-0.6.1.crate`.
 - Repository declared by package metadata: `https://github.com/pdeljanov/Symphonia`.
 - Authors declared by package metadata: `Philip Deljanov <philip.deljanov@gmail.com>`.
 - MPL-2.0 terms: `https://www.mozilla.org/MPL/2.0/`; obtain the checksum-bound source archive above.
