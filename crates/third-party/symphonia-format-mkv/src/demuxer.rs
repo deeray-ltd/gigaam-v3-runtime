@@ -375,6 +375,9 @@ impl<'s> MkvReader<'s> {
             let private_mode = if batch_audio && (selected_audio || !is_known_audio_track(&track)) {
                 CodecPrivateMode::Omit
             }
+            else if batch_audio {
+                CodecPrivateMode::BatchSelected
+            }
             else if defer_blocks && !selected_audio {
                 CodecPrivateMode::CompactVorbisSetup
             }
