@@ -9,6 +9,9 @@ used by GigaAM v3 Runtime.
 - SHA-256 of that archive: `d015c5c0558864665894b3f4cbd95e10abb01b9c868e751c72670f326a56360e`
 
 The archive's normalized manifest and Rust sources are included. The local
-changes add a seekable sequential read path for batch audio. The batch path
-skips unselected payloads and can read an interleaved PCM track in bounded,
-sample-aligned packets.
+changes add seekable batch-audio paths. The selected-audio path scans track
+entries sequentially, replays block headers to validate interleaved tracks with
+bounded state, and reads selected AAC, FLAC, and MP3 packets through scoped
+ranges. Interleaved PCM uses bounded, sample-aligned packets. The selected-audio
+path skips optional metadata and retains codec configuration needed by the
+decoder; the original batch constructor retains its track metadata behavior.
