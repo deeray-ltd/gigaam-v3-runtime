@@ -222,7 +222,10 @@ pub struct AudioDecoderOptions {
 
 impl Default for AudioDecoderOptions {
     fn default() -> Self {
-        Self { gapless: true, verify: false }
+        Self {
+            gapless: true,
+            verify: false,
+        }
     }
 }
 
@@ -285,6 +288,15 @@ pub trait AudioDecoder: Send + Sync {
     ///
     /// This method is identical to `decode` but takes a `PacketRef` for zero-copy packet passing.
     fn decode_ref(&mut self, packet: &PacketRef<'_>) -> Result<GenericAudioBufferRef<'_>>;
+
+    /// Decode directly from a finite packet source when supported.
+    fn decode_input(
+        &mut self,
+        _info: crate::packet::PacketInfo,
+        _data: &mut dyn crate::io::FinitePacketInput,
+    ) -> Result<GenericAudioBufferRef<'_>> {
+        crate::errors::unsupported_error("finite packet input")
+    }
 
     /// Optionally, obtain post-decode information such as the verification status.
     fn finalize(&mut self) -> FinalizeResult;

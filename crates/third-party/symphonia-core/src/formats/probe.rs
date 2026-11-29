@@ -39,7 +39,9 @@ mod bloom {
 
     impl Default for BloomFilter {
         fn default() -> Self {
-            BloomFilter { filter: vec![0; BloomFilter::M >> 6].into_boxed_slice() }
+            BloomFilter {
+                filter: vec![0; BloomFilter::M >> 6].into_boxed_slice(),
+            }
         }
     }
 
@@ -266,7 +268,10 @@ pub struct Hint {
 impl Hint {
     /// Instantiate an empty `Hint`.
     pub fn new() -> Self {
-        Hint { extension: None, mime_type: None }
+        Hint {
+            extension: None,
+            mime_type: None,
+        }
     }
 
     /// Add a file extension hint.
@@ -327,7 +332,10 @@ impl Probe {
 
     /// Instantiate a probe with custom options.
     pub fn new_with_options(opts: &ProbeOptions) -> Self {
-        Probe { opts: *opts, ..Default::default() }
+        Probe {
+            opts: *opts,
+            ..Default::default()
+        }
     }
 
     /// Register the parameterized format reader at the standard tier.
@@ -429,45 +437,61 @@ impl Probe {
     pub fn probe<'s>(
         &self,
         hint: &Hint,
+        mss: MediaSourceStream<'s>,
+        fmt_opts: FormatOptions,
+        meta_opts: MetadataOptions,
+    ) -> Result<Box<dyn FormatReader + 's>> {
+        self.probe_with(
+            hint,
+            mss,
+            fmt_opts,
+            meta_opts,
+            |_, factory, mss, opts| factory(mss, opts),
+            |_, _| Ok(false),
+        )
+    }
+
+    /// Probe using custom format construction and optional sequential metadata handling.
+    /// The metadata callback returns true when it has consumed the matching metadata.
+    pub fn probe_with<'s, F, M>(
+        &self,
+        hint: &Hint,
         mut mss: MediaSourceStream<'s>,
         mut fmt_opts: FormatOptions,
         meta_opts: MetadataOptions,
-    ) -> Result<Box<dyn FormatReader + 's>> {
-        // Probe for trailing metadata only if the media source stream is seekable, and the length
-        // is known.
+        format: F,
+        mut metadata: M,
+    ) -> Result<Box<dyn FormatReader + 's>>
+    where
+        F: FnOnce(
+            FormatInfo,
+            FormatFactoryFn,
+            MediaSourceStream<'s>,
+            FormatOptions,
+        ) -> Result<Box<dyn FormatReader + 's>>,
+        M: FnMut(&MetadataInfo, &mut MediaSourceStream<'s>) -> Result<bool>,
+    {
         if mss.is_seekable() {
             if let Some(end) = mss.byte_len() {
-                // The initial position of the stream will be restored after probing for trailing
-                // metadata.
                 let init_pos = mss.pos();
-
                 mss = self.probe_trailing(mss, end, &mut fmt_opts, meta_opts)?;
-
-                // Restore position.
                 mss.seek(SeekFrom::Start(init_pos))?;
             }
         }
-
-        // Loop over all elements in the stream until a container format is found.
         loop {
             match self.next(&mut mss, hint)? {
-                // If a container format is found, return an instance to it's reader.
-                ProbeMatch::Format { factory, .. } => {
-                    // Instantiate the format reader.
-                    return factory(mss, fmt_opts);
+                ProbeMatch::Format { info, factory } => {
+                    return format(info, factory, mss, fmt_opts);
                 }
-                // If metadata was found, instantiate the metadata reader, read the metadata, and
-                // push it onto the metadata log.
-                ProbeMatch::Metadata { factory, .. } => {
-                    let mut reader = factory(mss, meta_opts)?;
-                    read_and_append_metadata(&mut reader, &mut fmt_opts)?;
-                    mss = reader.into_inner();
+                ProbeMatch::Metadata { info, factory } => {
+                    if !metadata(&info, &mut mss)? {
+                        let mut reader = factory(mss, meta_opts)?;
+                        read_and_append_metadata(&mut reader, &mut fmt_opts)?;
+                        mss = reader.into_inner();
+                    }
                 }
             }
         }
-
-        // This function returns when either the end-of-stream is reached, an error occurs, or a
-        // container format is found.
     }
 
     /// Scans for trailing metadata relative to the end position of the provided
@@ -493,7 +517,11 @@ impl Probe {
                 continue;
             }
 
-            trace!("probing for trailing metadata at offset -{} ({})", anchor, end - anchor);
+            trace!(
+                "probing for trailing metadata at offset -{} ({})",
+                anchor,
+                end - anchor
+            );
 
             // Seek to the anchor point. In this best case, this seek will only invalidate the
             // lookahead buffer once for the first anchor, and then seek around the lookahead buffer
@@ -552,7 +580,12 @@ impl Probe {
         let mut count = 0;
 
         // Scan the stream byte-by-byte. Shifting each byte through a 2-byte window.
-        while let Ok(byte) = mss.read_byte() {
+        loop {
+            let byte = match mss.read_byte() {
+                Ok(byte) => byte,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err.into()),
+            };
             win = (win << 8) | u16::from(byte);
 
             count += 1;
@@ -588,8 +621,7 @@ impl Probe {
 
         if count < self.opts.max_probe_depth {
             error!("probe reached EOF at {count} bytes");
-        }
-        else {
+        } else {
             // Could not find any marker within the probe limit.
             error!("reached probe limit of {} bytes", self.opts.max_probe_depth);
         }
@@ -613,23 +645,35 @@ impl Probe {
         // TODO: Only pass &win[..win_len].
 
         // Try to find a descriptor in the preferred tier.
-        if let Some(inst) =
-            find_reader(mss, &self.preferred, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.preferred,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+        )? {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the standard tier.
-        if let Some(inst) =
-            find_reader(mss, &self.standard, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.standard,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+        )? {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the fallback tier.
-        if let Some(inst) =
-            find_reader(mss, &self.fallback, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.fallback,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+        )? {
             return Ok(Some(inst));
         }
 
@@ -647,7 +691,11 @@ fn read_and_append_metadata<'s>(
     debug!("appending '{}' metadata", reader.metadata_info().short_name);
 
     // Append it to the metadata log.
-    fmt_opts.external_data.metadata.get_or_insert_with(Default::default).push(metadata.revision);
+    fmt_opts
+        .external_data
+        .metadata
+        .get_or_insert_with(Default::default)
+        .push(metadata.revision);
 
     // Append relevant side data.
     for side_data in metadata.side_data {
@@ -681,7 +729,11 @@ fn find_reader(
             let is_match = win[0..marker.len()] == **marker;
 
             if is_match {
-                trace!("found the marker {:x?} @ {} bytes", &win[0..marker.len()], mss.pos());
+                trace!(
+                    "found the marker {:x?} @ {} bytes",
+                    &win[0..marker.len()],
+                    mss.pos()
+                );
             }
 
             is_match
@@ -693,7 +745,10 @@ fn find_reader(
             if let Score::Supported(score) = score(desc, mss, max_depth)? {
                 match &desc.specific {
                     ProbeMatch::Format { info, .. } => {
-                        debug!("selected format reader '{}' with score {}", info.short_name, score)
+                        debug!(
+                            "selected format reader '{}' with score {}",
+                            info.short_name, score
+                        )
                     }
                     ProbeMatch::Metadata { info, .. } => {
                         debug!(

@@ -9,3 +9,6 @@ from this directory.
 - Archive SHA-256 `98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add`
 
 The normalized manifest, library, and any packaged tests come from that archive.
+
+The local decoder can find the first frame header within a finite packet
+reader and retain only the frame body required by the layer decoder.

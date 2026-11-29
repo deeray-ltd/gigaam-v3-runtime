@@ -12,8 +12,8 @@ use symphonia_core::codecs::audio::{
 };
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
-use symphonia_core::io::FiniteStream;
-use symphonia_core::packet::PacketRef;
+use symphonia_core::io::{BufReader, FinitePacketInput, FiniteStream};
+use symphonia_core::packet::{PacketInfo, PacketRef};
 use symphonia_core::support_audio_codec;
 
 #[cfg(feature = "mp1")]
@@ -79,7 +79,12 @@ impl MpaDecoder {
         // Create decoder state.
         let state = State::new(params.codec);
 
-        Ok(MpaDecoder { opts: *opts, params: params.clone(), state, buf: Default::default() })
+        Ok(MpaDecoder {
+            opts: *opts,
+            params: params.clone(),
+            state,
+            buf: Default::default(),
+        })
     }
 
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
@@ -92,11 +97,19 @@ impl MpaDecoder {
             return decode_error("mpa: invalid packet length");
         }
 
+        self.decode_body(PacketInfo::from(packet), &header, &mut reader)
+    }
+
+    fn decode_body(
+        &mut self,
+        info: PacketInfo,
+        header: &FrameHeader,
+        reader: &mut BufReader<'_>,
+    ) -> Result<()> {
         // The audio buffer can only be created after the first frame is decoded.
         if self.buf.is_unused() {
             self.buf = AudioBuffer::new(header.spec(), 1152);
-        }
-        else {
+        } else {
             // Ensure the packet contains an audio frame with the same signal specification as the
             // buffer.
             //
@@ -113,22 +126,23 @@ impl MpaDecoder {
         match &mut self.state {
             #[cfg(feature = "mp1")]
             State::Layer1(layer) if header.layer == MpegLayer::Layer1 => {
-                layer.decode(&mut reader, &header, &mut self.buf)?;
+                layer.decode(reader, header, &mut self.buf)?;
             }
             #[cfg(feature = "mp2")]
             State::Layer2(layer) if header.layer == MpegLayer::Layer2 => {
-                layer.decode(&mut reader, &header, &mut self.buf)?;
+                layer.decode(reader, header, &mut self.buf)?;
             }
             #[cfg(feature = "mp3")]
             State::Layer3(layer) if header.layer == MpegLayer::Layer3 => {
-                layer.decode(&mut reader, &header, &mut self.buf)?;
+                layer.decode(reader, header, &mut self.buf)?;
             }
             _ => return decode_error("mpa: invalid mpeg audio layer"),
         }
 
         // Trim gaps.
         if self.opts.gapless {
-            self.buf.trim(packet.trim_start.get() as usize, packet.trim_end.get() as usize);
+            self.buf
+                .trim(info.trim_start.get() as usize, info.trim_end.get() as usize);
         }
 
         Ok(())
@@ -158,8 +172,29 @@ impl AudioDecoder for MpaDecoder {
         if let Err(e) = self.decode_inner(packet) {
             self.buf.clear();
             Err(e)
+        } else {
+            Ok(self.buf.as_generic_audio_buffer_ref())
         }
-        else {
+    }
+
+    fn decode_input(
+        &mut self,
+        info: PacketInfo,
+        mut data: &mut dyn FinitePacketInput,
+    ) -> Result<GenericAudioBufferRef<'_>> {
+        let result = (|| {
+            let header = header::read_frame_header(&mut data)?;
+            if u64::try_from(header.frame_size).ok() != Some(data.bytes_available()) {
+                return decode_error("mpa: invalid packet length");
+            }
+            let mut body = vec![0; header.frame_size];
+            data.read_buf_exact(&mut body)?;
+            self.decode_body(info, &header, &mut BufReader::new(&body))
+        })();
+        if let Err(e) = result {
+            self.buf.clear();
+            Err(e)
+        } else {
             Ok(self.buf.as_generic_audio_buffer_ref())
         }
     }
@@ -193,5 +228,57 @@ impl RegisterableAudioDecoder for MpaDecoder {
             #[cfg(feature = "mp3")]
             support_audio_codec!(CODEC_ID_MP3, "mp3", "MPEG Audio Layer 3"),
         ]
+    }
+}
+
+#[cfg(all(test, feature = "mp3"))]
+mod tests {
+    use super::*;
+    use symphonia_core::audio::Audio;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    fn samples(buf: GenericAudioBufferRef<'_>) -> Vec<Vec<f32>> {
+        match buf {
+            GenericAudioBufferRef::F32(buf) => buf.iter_planes().map(<[f32]>::to_vec).collect(),
+            _ => panic!("MPEG decoder produces f32 samples"),
+        }
+    }
+
+    #[test]
+    fn ranged_input_matches_packet_with_prefix_trim_and_following_frame() {
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_MP3);
+        let mut stock = MpaDecoder::try_new(&params, &AudioDecoderOptions::default())
+            .expect("valid MP3 parameters");
+        let mut ranged = MpaDecoder::try_new(&params, &AudioDecoderOptions::default())
+            .expect("valid MP3 parameters");
+        // A complete MPEG-1 Layer III frame with empty side information and main data.
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        let mut prefixed = vec![0; 65_536];
+        prefixed.extend_from_slice(&frame);
+        for data in [&prefixed[..], &frame[..]] {
+            let mut packet = PacketRef::new(0, Timestamp::ZERO, Duration::new(1152), data);
+            packet.trim_start = Duration::new(11);
+            packet.trim_end = Duration::new(7);
+            let expected = samples(stock.decode_ref(&packet).expect("valid frame"));
+            let actual = samples(
+                ranged
+                    .decode_input(PacketInfo::from(&packet), &mut BufReader::new(data))
+                    .expect("valid ranged frame"),
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(actual[0].len(), 1134);
+        }
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        let packet = PacketRef::new(0, Timestamp::ZERO, Duration::new(1152), &trailing);
+        assert!(stock.decode_ref(&packet).is_err());
+        assert!(
+            ranged
+                .decode_input(PacketInfo::from(&packet), &mut BufReader::new(&trailing))
+                .is_err()
+        );
+        assert_eq!(ranged.last_decoded().frames(), 0);
     }
 }

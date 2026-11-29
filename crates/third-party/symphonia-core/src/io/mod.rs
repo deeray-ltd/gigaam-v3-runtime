@@ -389,7 +389,7 @@ pub trait ReadBytes {
     fn pos(&self) -> u64;
 }
 
-impl<R: ReadBytes> ReadBytes for &mut R {
+impl<R: ReadBytes + ?Sized> ReadBytes for &mut R {
     #[inline(always)]
     fn read_byte(&mut self) -> io::Result<u8> {
         (*self).read_byte()
@@ -500,7 +500,7 @@ pub trait SeekBuffered {
     }
 }
 
-impl<F: FiniteStream> FiniteStream for &mut F {
+impl<F: FiniteStream + ?Sized> FiniteStream for &mut F {
     fn byte_len(&self) -> u64 {
         (**self).byte_len()
     }
@@ -525,6 +525,11 @@ pub trait FiniteStream {
     /// Returns the number of bytes available for reading.
     fn bytes_available(&self) -> u64;
 }
+
+/// A finite packet source with no seeking capability.
+pub trait FinitePacketInput: ReadBytes + FiniteStream {}
+
+impl<T: ReadBytes + FiniteStream + ?Sized> FinitePacketInput for T {}
 
 /// Safely read an untrusted amount of bytes into a boxed slice using a given read function.
 ///

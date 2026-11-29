@@ -10,6 +10,271 @@
 use crate::io::BufReader;
 use crate::units::{Duration, Timestamp};
 
+/// Timing and track information associated with a packet.
+#[derive(Clone, Copy, Debug)]
+pub struct PacketInfo {
+    /// Track identifier.
+    pub track_id: u32,
+    /// Presentation timestamp.
+    pub pts: Timestamp,
+    /// Decode timestamp.
+    pub dts: Timestamp,
+    /// Valid frame duration.
+    pub dur: Duration,
+    /// Frames trimmed from the beginning.
+    pub trim_start: Duration,
+    /// Frames trimmed from the end.
+    pub trim_end: Duration,
+}
+
+impl PacketInfo {
+    /// Construct untrimmed packet information with DTS equal to PTS.
+    pub fn new(track_id: u32, pts: Timestamp, dur: Duration) -> Self {
+        Self {
+            track_id,
+            pts,
+            dts: pts,
+            dur,
+            trim_start: Duration::ZERO,
+            trim_end: Duration::ZERO,
+        }
+    }
+}
+
+impl From<&Packet> for PacketInfo {
+    fn from(packet: &Packet) -> Self {
+        Self::from(&packet.as_packet_ref())
+    }
+}
+
+impl From<&PacketRef<'_>> for PacketInfo {
+    fn from(packet: &PacketRef<'_>) -> Self {
+        Self {
+            track_id: packet.track_id,
+            pts: packet.pts,
+            dts: packet.dts,
+            dur: packet.dur,
+            trim_start: packet.trim_start,
+            trim_end: packet.trim_end,
+        }
+    }
+}
+
+/// Synchronous consumer of an owned packet or a bounded packet range.
+pub trait PacketVisitor {
+    /// Consume an owned packet.
+    fn visit_owned(&mut self, packet: Packet) -> crate::errors::Result<()>;
+    /// Consume a range while the containing reader remains borrowed.
+    fn visit_range(
+        &mut self,
+        info: PacketInfo,
+        data: &mut dyn crate::io::FinitePacketInput,
+    ) -> crate::errors::Result<()>;
+}
+
+/// Both the packet operation and structural position restoration failed.
+#[derive(Debug)]
+pub struct PacketRestoreError {
+    /// Failure of the packet operation.
+    pub operation: crate::errors::Error,
+    /// Failure while restoring the container position.
+    pub restore: crate::errors::Error,
+}
+
+impl std::fmt::Display for PacketRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "packet operation failed: {}; restoration failed: {}",
+            self.operation, self.restore
+        )
+    }
+}
+
+impl std::error::Error for PacketRestoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.operation)
+    }
+}
+
+/// Combine an operation and its mandatory structural restoration.
+pub fn complete_packet_range(
+    operation: crate::errors::Result<()>,
+    restore: crate::errors::Result<()>,
+) -> crate::errors::Result<()> {
+    match (operation, restore) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(operation), Err(restore)) => {
+            Err(std::io::Error::other(PacketRestoreError { operation, restore }).into())
+        }
+    }
+}
+
+/// Visit a finite packet at the current cursor and drain its unread tail.
+/// Physical errors are retained even when the visitor consumes the immediate error.
+pub fn visit_packet_range<R: crate::io::ReadBytes + ?Sized>(
+    reader: &mut R,
+    len: u64,
+    info: PacketInfo,
+    visitor: &mut dyn PacketVisitor,
+) -> crate::errors::Result<()> {
+    let start = reader.pos();
+    start
+        .checked_add(len)
+        .ok_or_else(|| std::io::Error::other("packet range overflow"))?;
+    let mut range = PacketRange {
+        reader,
+        len,
+        start,
+        read: 0,
+        failure: None,
+    };
+    let result = visitor.visit_range(info, &mut range);
+    if range.failure.is_none() && !matches!(result, Err(crate::errors::Error::IoError(_))) {
+        let mut buf = [0u8; 8192];
+        while range.read < len {
+            let available = len - range.read;
+            let count = usize::try_from(
+                available.min(u64::try_from(buf.len()).expect("buffer size fits u64")),
+            )
+            .expect("bounded buffer length");
+            if let Err(err) = crate::io::ReadBytes::read_buf_exact(&mut range, &mut buf[..count]) {
+                if range.failure.is_none() {
+                    return Err(err.into());
+                }
+                break;
+            }
+        }
+    }
+    if let Some(err) = range.failure {
+        return Err(err.into());
+    }
+    result
+}
+
+struct PacketRange<'a, R: crate::io::ReadBytes + ?Sized> {
+    reader: &'a mut R,
+    len: u64,
+    start: u64,
+    read: u64,
+    failure: Option<std::io::Error>,
+}
+
+impl<R: crate::io::ReadBytes + ?Sized> crate::io::FiniteStream for PacketRange<'_, R> {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+    fn bytes_available(&self) -> u64 {
+        self.len - self.read
+    }
+}
+
+impl<R: crate::io::ReadBytes + ?Sized> crate::io::ReadBytes for PacketRange<'_, R> {
+    fn read_byte(&mut self) -> std::io::Result<u8> {
+        let mut b = [0; 1];
+        self.read_buf_exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn read_double_bytes(&mut self) -> std::io::Result<[u8; 2]> {
+        let mut b = [0; 2];
+        self.read_buf_exact(&mut b)?;
+        Ok(b)
+    }
+    fn read_triple_bytes(&mut self) -> std::io::Result<[u8; 3]> {
+        let mut b = [0; 3];
+        self.read_buf_exact(&mut b)?;
+        Ok(b)
+    }
+    fn read_quad_bytes(&mut self) -> std::io::Result<[u8; 4]> {
+        let mut b = [0; 4];
+        self.read_buf_exact(&mut b)?;
+        Ok(b)
+    }
+    fn read_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(err) = &self.failure {
+            return Err(std::io::Error::new(err.kind(), "packet source failed"));
+        }
+        let count = usize::try_from(
+            (self.len - self.read).min(u64::try_from(buf.len()).expect("buffer size fits u64")),
+        )
+        .expect("bounded buffer length");
+        if count == 0 {
+            return Ok(0);
+        }
+        match self.reader.read_buf(&mut buf[..count]) {
+            Ok(0) => {
+                let err = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                self.failure = Some(err);
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            }
+            Ok(n) => {
+                self.read += u64::try_from(n).expect("read size fits u64");
+                Ok(n)
+            }
+            Err(err) => {
+                let kind = err.kind();
+                self.failure = Some(err);
+                Err(std::io::Error::new(kind, "packet source failed"))
+            }
+        }
+    }
+    fn read_buf_exact(&mut self, mut buf: &mut [u8]) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read_buf(buf)?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+    fn scan_bytes_aligned<'a>(
+        &mut self,
+        pattern: &[u8],
+        align: usize,
+        buf: &'a mut [u8],
+    ) -> std::io::Result<&'a mut [u8]> {
+        if pattern.is_empty() || align == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid scan pattern",
+            ));
+        }
+        let count = usize::try_from(
+            (self.len - self.read).min(u64::try_from(buf.len()).expect("buffer size fits u64")),
+        )
+        .expect("bounded buffer length");
+        for i in 0..count {
+            buf[i] = self.read_byte()?;
+            if i + 1 >= pattern.len()
+                && (i + 1 - pattern.len()) % align == 0
+                && &buf[i + 1 - pattern.len()..=i] == pattern
+            {
+                return Ok(&mut buf[..=i]);
+            }
+        }
+        Ok(&mut buf[..count])
+    }
+
+    fn ignore_bytes(&mut self, mut count: u64) -> std::io::Result<()> {
+        let mut buf = [0; 8192];
+        while count > 0 {
+            let n =
+                usize::try_from(count.min(u64::try_from(buf.len()).expect("buffer size fits u64")))
+                    .expect("bounded buffer length");
+            self.read_buf_exact(&mut buf[..n])?;
+            count -= u64::try_from(n).expect("buffer size fits u64");
+        }
+        Ok(())
+    }
+    fn pos(&self) -> u64 {
+        self.start + self.read
+    }
+}
+
 /// A `Packet` contains a discrete amount of encoded data for a single codec bitstream. The exact
 /// amount of data is bounded, but not defined, and is dependant on the container and/or the
 /// encapsulated codec.
@@ -94,7 +359,9 @@ impl Packet {
     /// such, this is a sum of the duration, start trim, and end trim.
     #[inline]
     pub const fn block_dur(&self) -> Duration {
-        self.dur.saturating_add(self.trim_start).saturating_add(self.trim_end)
+        self.dur
+            .saturating_add(self.trim_start)
+            .saturating_add(self.trim_end)
     }
 
     /// Get a `BufReader` to read the packet data buffer sequentially.
@@ -190,7 +457,9 @@ impl<'a> PacketRef<'a> {
     /// Get the duration of all *decoded* frames in the packet in `TimeBase` units.
     #[inline]
     pub const fn block_dur(&self) -> Duration {
-        self.dur.saturating_add(self.trim_start).saturating_add(self.trim_end)
+        self.dur
+            .saturating_add(self.trim_start)
+            .saturating_add(self.trim_end)
     }
 
     /// Get a `BufReader` to read the packet data buffer sequentially.
@@ -320,7 +589,13 @@ mod builder {
             block_dur: Duration,
             end_pts: Option<Timestamp>,
         ) -> PacketBuilder<T, HasPts, HasDur, B> {
-            let Self { track_id, pts, buf, dts, .. } = self;
+            let Self {
+                track_id,
+                pts,
+                buf,
+                dts,
+                ..
+            } = self;
 
             // All frames with a negative PTS must be trimmed first. This duration may exceed the
             // number of decoded frames.
@@ -337,24 +612,58 @@ mod builder {
                 }
             }
 
-            let dur = block_dur.saturating_sub(self.trim_start).saturating_sub(self.trim_end);
+            let dur = block_dur
+                .saturating_sub(self.trim_start)
+                .saturating_sub(self.trim_end);
 
-            PacketBuilder { track_id, pts, dur: HasDur(dur), buf, dts, trim_start, trim_end }
+            PacketBuilder {
+                track_id,
+                pts,
+                dur: HasDur(dur),
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+            }
         }
     }
 
     impl<T, P, B> PacketBuilder<T, P, NoDur, B> {
         /// Provide the packet's duration including delay and padding frames.
         pub fn dur(self, dur: Duration) -> PacketBuilder<T, P, HasDur, B> {
-            let Self { track_id, pts, buf, dts, trim_start, trim_end, .. } = self;
-            PacketBuilder { track_id, pts, dur: HasDur(dur), buf, dts, trim_start, trim_end }
+            let Self {
+                track_id,
+                pts,
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+                ..
+            } = self;
+            PacketBuilder {
+                track_id,
+                pts,
+                dur: HasDur(dur),
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+            }
         }
     }
 
     impl<T, P, D, B> PacketBuilder<T, P, D, B> {
         /// Provide the track ID.
         pub fn track_id(self, track_id: u32) -> PacketBuilder<HasTrackId, P, D, B> {
-            let Self { pts, dur, buf, dts, trim_start, trim_end, .. } = self;
+            let Self {
+                pts,
+                dur,
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+                ..
+            } = self;
             PacketBuilder {
                 track_id: HasTrackId(track_id),
                 pts,
@@ -368,24 +677,72 @@ mod builder {
 
         /// Provide the presentation timestamp (PTS).
         pub fn pts(self, pts: Timestamp) -> PacketBuilder<T, HasPts, D, B> {
-            let Self { track_id, dur, buf, dts, trim_start, trim_end, .. } = self;
-            PacketBuilder { track_id, pts: HasPts(pts), dur, buf, dts, trim_start, trim_end }
+            let Self {
+                track_id,
+                dur,
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+                ..
+            } = self;
+            PacketBuilder {
+                track_id,
+                pts: HasPts(pts),
+                dur,
+                buf,
+                dts,
+                trim_start,
+                trim_end,
+            }
         }
 
         /// Provide the packet's data buffer.
         ///
         /// When holding an owned data buffer, an owning `Packet` is built.
         pub fn data(self, buf: impl Into<Box<[u8]>>) -> PacketBuilder<T, P, D, HasBuf> {
-            let Self { track_id, pts, dur, dts, trim_start, trim_end, .. } = self;
-            PacketBuilder { track_id, pts, dur, buf: HasBuf(buf.into()), dts, trim_start, trim_end }
+            let Self {
+                track_id,
+                pts,
+                dur,
+                dts,
+                trim_start,
+                trim_end,
+                ..
+            } = self;
+            PacketBuilder {
+                track_id,
+                pts,
+                dur,
+                buf: HasBuf(buf.into()),
+                dts,
+                trim_start,
+                trim_end,
+            }
         }
 
         /// Provide the packet's data buffer as a non-owning reference.
         ///
         /// When holding a non-owning data buffer reference, a non-owning `PacketRef` is built.
         pub fn data_by_ref<'a>(self, buf: &'a [u8]) -> PacketBuilder<T, P, D, HasBufRef<'a>> {
-            let Self { track_id, pts, dur, dts, trim_start, trim_end, .. } = self;
-            PacketBuilder { track_id, pts, dur, buf: HasBufRef(buf), dts, trim_start, trim_end }
+            let Self {
+                track_id,
+                pts,
+                dur,
+                dts,
+                trim_start,
+                trim_end,
+                ..
+            } = self;
+            PacketBuilder {
+                track_id,
+                pts,
+                dur,
+                buf: HasBufRef(buf),
+                dts,
+                trim_start,
+                trim_end,
+            }
         }
 
         /// Provide the decode timestamp (DTS).
@@ -414,6 +771,39 @@ pub use builder::PacketBuilder;
 mod tests {
     use super::PacketBuilder;
     use crate::units::{Duration, Timestamp};
+
+    struct ReadPrefix;
+
+    impl super::PacketVisitor for ReadPrefix {
+        fn visit_owned(&mut self, _: super::Packet) -> crate::errors::Result<()> {
+            Ok(())
+        }
+        fn visit_range(
+            &mut self,
+            _: super::PacketInfo,
+            data: &mut dyn crate::io::FinitePacketInput,
+        ) -> crate::errors::Result<()> {
+            assert_eq!(data.bytes_available(), 3);
+            assert_eq!(data.read_byte()?, 1);
+            assert_eq!(data.bytes_available(), 2);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packet_range_drains_and_detects_truncation() {
+        use crate::io::ReadBytes;
+        let mut reader = crate::io::BufReader::new(&[0, 1, 2, 3, 4]);
+        assert_eq!(reader.read_byte().expect("prefix"), 0);
+        let info = super::PacketInfo::new(1, Timestamp::ZERO, Duration::ZERO);
+        super::visit_packet_range(&mut reader, 3, info, &mut ReadPrefix).expect("complete packet");
+        assert_eq!(reader.read_byte().expect("following byte"), 4);
+        let mut truncated = crate::io::BufReader::new(&[1, 2]);
+        assert!(matches!(
+            super::visit_packet_range(&mut truncated, 3, info, &mut ReadPrefix),
+            Err(crate::errors::Error::IoError(_))
+        ));
+    }
 
     #[test]
     fn verify_packet_ref_creation() {

@@ -9,3 +9,6 @@ from this directory.
 - Archive SHA-256 `f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c`
 
 The normalized manifest, library, and any packaged tests come from that archive.
+
+The local decoder accepts finite packet input directly while sharing the existing
+AAC element decoding and synthesis path with borrowed packets.

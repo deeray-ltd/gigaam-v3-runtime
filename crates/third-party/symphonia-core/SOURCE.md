@@ -9,3 +9,6 @@ from this directory.
 - Archive SHA-256 `01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0`
 
 The normalized manifest, library, and any packaged tests come from that archive.
+
+The local changes support finite packet readers, range completion, and format
+probing with caller-supplied construction and sequential metadata handling.

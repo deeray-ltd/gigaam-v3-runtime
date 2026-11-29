@@ -9,3 +9,6 @@ from this directory.
 - Archive SHA-256 `6405d5c34ff6f8f7ca08a4101efe66d21e180f7322ef9359900a0e55698a7892`
 
 The normalized manifest, library, and any packaged tests come from that archive.
+
+The local decoder also accepts a finite packet reader and shares frame parsing,
+sample reconstruction, and verification with its contiguous packet input.

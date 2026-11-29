@@ -20,8 +20,10 @@ use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia_core::codecs::audio::{AudioDecoder, FinalizeResult};
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
 use symphonia_core::errors::{Result, unsupported_error};
-use symphonia_core::io::{BitReaderLtr, FiniteBitStream, ReadBitsLtr};
-use symphonia_core::packet::PacketRef;
+use symphonia_core::io::{
+    BitReaderLtr, FiniteBitStream, FiniteBitStreamLtr, FinitePacketInput, ReadBitsLtr,
+};
+use symphonia_core::packet::{PacketInfo, PacketRef};
 use symphonia_core::{codec_profile, support_audio_codec};
 
 use symphonia_common::mpeg::audio::{AudioObjectType, AudioSpecificConfig};
@@ -60,8 +62,7 @@ impl AacDecoder {
         let asc = if let Some(extra_data_buf) = &params.extra_data {
             validate!(extra_data_buf.len() >= 2);
             AudioSpecificConfig::read(extra_data_buf)?
-        }
-        else {
+        } else {
             // Otherwise, assume there is no ASC and use the codec parameters for ADTS.
             let mut asc = AudioSpecificConfig::default();
 
@@ -99,34 +100,51 @@ impl AacDecoder {
         // Clone and amend the codec parameters with information from the extra data.
         let mut params = params.clone();
 
-        params.with_channels(channels.clone()).with_sample_rate(asc.sample_rate);
+        params
+            .with_channels(channels.clone())
+            .with_sample_rate(asc.sample_rate);
 
         let sbinfo = GASubbandInfo::find(asc.sample_rate);
 
         let buf = AudioBuffer::new(AudioSpec::new(asc.sample_rate, channels), asc.samples);
 
-        Ok(AacDecoder { asc, pairs: Vec::new(), dsp: dsp::Dsp::new(), sbinfo, params, buf })
+        Ok(AacDecoder {
+            asc,
+            pairs: Vec::new(),
+            dsp: dsp::Dsp::new(),
+            sbinfo,
+            params,
+            buf,
+        })
     }
 
     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
         if self.pairs.len() <= pair_no {
-            self.pairs.push(cpe::ChannelPair::new(pair, channel, self.sbinfo));
-        }
-        else {
+            self.pairs
+                .push(cpe::ChannelPair::new(pair, channel, self.sbinfo));
+        } else {
             validate!(self.pairs[pair_no].channel == channel);
             validate!(self.pairs[pair_no].is_pair == pair);
         }
 
-        let max_channels = self.asc.channels.as_ref().map_or(0, |channels| channels.count());
+        let max_channels = self
+            .asc
+            .channels
+            .as_ref()
+            .map_or(0, |channels| channels.count());
         validate!(if pair { channel + 1 } else { channel } < max_channels);
 
         Ok(())
     }
 
-    fn decode_ga<B: ReadBitsLtr + FiniteBitStream>(&mut self, bs: &mut B) -> Result<()> {
+    fn decode_ga<B: ReadBitsLtr>(
+        &mut self,
+        bs: &mut B,
+        has_element: impl Fn(&B) -> bool,
+    ) -> Result<()> {
         let mut cur_pair = 0;
         let mut cur_ch = 0;
-        while bs.bits_left() > 3 {
+        while has_element(bs) {
             let id = bs.read_bits_leq32(3)?;
 
             match id {
@@ -228,16 +246,18 @@ impl AacDecoder {
     //     }
     // }
 
-    fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
+    fn decode_inner<B: ReadBitsLtr>(
+        &mut self,
+        bs: &mut B,
+        has_element: impl Fn(&B) -> bool,
+    ) -> Result<()> {
         // Clear the audio output buffer.
         self.buf.clear();
         self.buf.render_uninit(None);
 
-        let mut bs = BitReaderLtr::new(packet.data);
-
         // Choose decode step based on the object type.
         match self.asc.object_type {
-            AudioObjectType::Lc => self.decode_ga(&mut bs)?,
+            AudioObjectType::Lc => self.decode_ga(bs, has_element)?,
             _ => return unsupported_error("aac: object type"),
         }
 
@@ -254,7 +274,10 @@ impl AudioDecoder for AacDecoder {
 
     fn codec_info(&self) -> &CodecInfo {
         // Only one codec is supported.
-        &Self::supported_codecs().first().expect("at least one codec registered").info
+        &Self::supported_codecs()
+            .first()
+            .expect("at least one codec registered")
+            .info
     }
 
     fn codec_params(&self) -> &AudioCodecParameters {
@@ -262,11 +285,25 @@ impl AudioDecoder for AacDecoder {
     }
 
     fn decode_ref(&mut self, packet: &PacketRef<'_>) -> Result<GenericAudioBufferRef<'_>> {
-        if let Err(e) = self.decode_inner(packet) {
+        let mut bs = BitReaderLtr::new(packet.data);
+        if let Err(e) = self.decode_inner(&mut bs, |bs| bs.bits_left() > 3) {
             self.buf.clear();
             Err(e)
+        } else {
+            Ok(self.buf.as_generic_audio_buffer_ref())
         }
-        else {
+    }
+
+    fn decode_input(
+        &mut self,
+        _info: PacketInfo,
+        data: &mut dyn FinitePacketInput,
+    ) -> Result<GenericAudioBufferRef<'_>> {
+        let mut bs = FiniteBitStreamLtr::new(data);
+        if let Err(e) = self.decode_inner(&mut bs, |bs| bs.remaining_bits() > 3) {
+            self.buf.clear();
+            Err(e)
+        } else {
             Ok(self.buf.as_generic_audio_buffer_ref())
         }
     }
@@ -298,7 +335,68 @@ impl RegisterableAudioDecoder for AacDecoder {
             CODEC_ID_AAC,
             "aac",
             "Advanced Audio Coding",
-            &[codec_profile!(CODEC_PROFILE_AAC_LC, "aac-lc", "Low Complexity"),]
+            &[codec_profile!(
+                CODEC_PROFILE_AAC_LC,
+                "aac-lc",
+                "Low Complexity"
+            ),]
         )]
+    }
+}
+
+#[cfg(test)]
+mod finite_input_tests {
+    use super::*;
+    use symphonia_core::io::{BufReader, ScopedStream};
+    use symphonia_core::units::{Duration, Timestamp};
+
+    fn decoder() -> AacDecoder {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_AAC)
+            .with_extra_data(vec![0x11, 0x88].into_boxed_slice());
+        AacDecoder::try_new(&params, &AudioDecoderOptions::default())
+            .expect("AAC-LC mono configuration is supported")
+    }
+
+    #[test]
+    fn dse_and_terminator_match_borrowed_and_finite_input() {
+        // A byte-aligned data stream element, followed by ID_TERM and padding.
+        let data = [0x81, 0x03, 0x12, 0x34, 0x56, 0xe0];
+        let mut packet = PacketRef::new(1, Timestamp::ZERO, Duration::new(1024), &data);
+        packet.trim_start = Duration::new(10);
+        packet.trim_end = Duration::new(20);
+        let info = PacketInfo::from(&packet);
+        let mut borrowed = decoder();
+        let mut finite = decoder();
+        let a = borrowed
+            .decode_ref(&packet)
+            .expect("borrowed DSE packet decodes");
+        let b = finite
+            .decode_input(info, &mut BufReader::new(&data))
+            .expect("finite DSE packet decodes");
+        assert_eq!(a.frames(), b.frames());
+        assert_eq!(a.spec(), b.spec());
+    }
+
+    #[test]
+    fn finite_input_reports_truncation_and_clears_output() {
+        let mut decoder = decoder();
+        let info = PacketInfo::new(1, Timestamp::ZERO, Duration::new(1024));
+        // The DSE declares three bytes but only one follows.
+        let data = [0x81, 0x03, 0x12];
+        assert!(
+            decoder
+                .decode_input(info, &mut BufReader::new(&data))
+                .is_err()
+        );
+        assert_eq!(decoder.last_decoded().frames(), 0);
+        // A finite range whose backing source ends early reports physical I/O failure.
+        let mut input = ScopedStream::new(BufReader::new(&data), 6);
+        assert!(matches!(
+            decoder.decode_input(info, &mut input),
+            Err(symphonia_core::errors::Error::IoError(_))
+        ));
+        assert_eq!(decoder.last_decoded().frames(), 0);
     }
 }

@@ -455,7 +455,11 @@ impl MediaInfo {
     /// This function only populates the timebase, duration, and start timestamp. Other fields
     /// are defaulted and must be populated manually.
     pub fn from_track(track: &Track) -> Self {
-        MediaInfo { time_base: track.time_base, duration: track.duration, start_ts: track.start_ts }
+        MediaInfo {
+            time_base: track.time_base,
+            duration: track.duration,
+            start_ts: track.start_ts,
+        }
     }
 
     /// For media that contains multiple tracks, populates and returns `MediaInfo` using the
@@ -596,24 +600,28 @@ pub trait FormatReader: Send + Sync {
     /// Get the first track of a certain track type.
     fn first_track(&self, track_type: TrackType) -> Option<&Track> {
         // Find the first track matching the desired track type.
-        self.tracks().iter().find(|track| matches_track_type(track, track_type))
+        self.tracks()
+            .iter()
+            .find(|track| matches_track_type(track, track_type))
     }
 
     /// Get the first track of a certain track type with a known (non-null) codec.
     fn first_track_known_codec(&self, track_type: TrackType) -> Option<&Track> {
         // Find the first track matching the desired track type with a known codec.
-        self.tracks().iter().find(|track| match &track.codec_params {
-            Some(CodecParameters::Audio(params)) if track_type == TrackType::Audio => {
-                params.codec != audio::CODEC_ID_NULL_AUDIO
-            }
-            Some(CodecParameters::Video(params)) if track_type == TrackType::Video => {
-                params.codec != video::CODEC_ID_NULL_VIDEO
-            }
-            Some(CodecParameters::Subtitle(params)) if track_type == TrackType::Subtitle => {
-                params.codec != subtitle::CODEC_ID_NULL_SUBTITLE
-            }
-            _ => false,
-        })
+        self.tracks()
+            .iter()
+            .find(|track| match &track.codec_params {
+                Some(CodecParameters::Audio(params)) if track_type == TrackType::Audio => {
+                    params.codec != audio::CODEC_ID_NULL_AUDIO
+                }
+                Some(CodecParameters::Video(params)) if track_type == TrackType::Video => {
+                    params.codec != video::CODEC_ID_NULL_VIDEO
+                }
+                Some(CodecParameters::Subtitle(params)) if track_type == TrackType::Subtitle => {
+                    params.codec != subtitle::CODEC_ID_NULL_SUBTITLE
+                }
+                _ => false,
+            })
     }
 
     /// Get the default track of a certain track type.
@@ -644,6 +652,17 @@ pub trait FormatReader: Send + Sync {
     /// If `Err(ResetRequired)` is returned, then the track list must be re-examined and all
     /// `Decoder`s re-created. All other errors are unrecoverable.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
+
+    /// Visit the next packet, using the owned packet path by default.
+    fn next_packet_with(&mut self, visitor: &mut dyn crate::packet::PacketVisitor) -> Result<bool> {
+        match self.next_packet()? {
+            Some(packet) => {
+                visitor.visit_owned(packet)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 
     /// Consumes the `FormatReader` and returns the underlying media source stream
     fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
