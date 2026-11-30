@@ -20,9 +20,10 @@ pub fn detect(
     serial: u32,
     buf: &[u8],
     skip_flac_metadata: bool,
+    bounded_config: bool,
 ) -> Result<Option<Box<dyn Mapper>>> {
     let mapper = flac::detect(serial, buf, skip_flac_metadata)?
-        .or(vorbis::detect(serial, buf)?)
+        .or(vorbis::detect(serial, buf, bounded_config)?)
         .or(opus::detect(serial, buf)?)
         .or_else(make_null_mapper);
 
@@ -75,6 +76,12 @@ pub trait Mapper: Send + Sync {
 
     /// Make a packet parser for parsing packet timing.
     fn make_parser(&self) -> Option<Box<dyn PacketParser>>;
+
+    /// Replace the batch decoder configuration with the replayed significant prefix.
+    fn set_decoder_config(&mut self, _config: Box<[u8]>) {}
+
+    /// Freeze decoder configuration after the batch initialization cutoff.
+    fn freeze_decoder_config(&mut self) {}
 
     /// Map a packet.
     fn map_packet(&mut self, packet: &[u8]) -> Result<MapResult>;

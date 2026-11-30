@@ -8,7 +8,9 @@ mod flac_audio;
 mod id3v2;
 mod pcm_geometry;
 pub use codecs::decode_bytes;
-use gigaam_audio::{AudioFile, FileDecoder, FileDecoderProvider, FileFormatMatch};
+use gigaam_audio::{
+    AudioContext, AudioError, AudioFile, FileDecoder, FileDecoderProvider, FileFormatMatch,
+};
 
 /// Format provider supplied by the build composition.
 pub struct Containers;
@@ -29,6 +31,17 @@ impl FileDecoderProvider for Containers {
     fn open(&self, source: Box<dyn AudioFile>, hint: Option<&str>) -> Result<FileDecoder, String> {
         Ok(FileDecoder::from_reader(Box::new(
             codecs::CodecFileReader::open(source, hint)?,
+        )))
+    }
+
+    fn open_with_context(
+        &self,
+        source: Box<dyn AudioFile>,
+        hint: Option<&str>,
+        context: AudioContext,
+    ) -> Result<FileDecoder, AudioError> {
+        Ok(FileDecoder::from_reader(Box::new(
+            codecs::CodecFileReader::open_with_context(source, hint, context)?,
         )))
     }
 }

@@ -98,6 +98,15 @@ identifies the MPL-2.0 source used by the build.
 The [symphonia-common source record](crates/third-party/symphonia-common/SOURCE.md)
 identifies the MPL-2.0 source used by the build.
 
+The CPU, CUDA, and TensorRT images include the MPL-2.0 license and source record for
+the local copies of these Symphonia crates. The corresponding checkout includes
+their complete source.
+
+- [symphonia-core](crates/third-party/symphonia-core/SOURCE.md)
+- [symphonia-codec-aac](crates/third-party/symphonia-codec-aac/SOURCE.md)
+- [symphonia-bundle-flac](crates/third-party/symphonia-bundle-flac/SOURCE.md)
+- [symphonia-bundle-mp3](crates/third-party/symphonia-bundle-mp3/SOURCE.md)
+
 ## Attribution
 
 The GPLv3 and LGPLv3 texts in [COPYING](COPYING) and

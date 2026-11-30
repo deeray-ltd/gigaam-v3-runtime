@@ -37,25 +37,28 @@ impl Atom for EsdsAtom {
             return decode_error("isomp4 (esds): missing es descriptor in esds");
         }
 
-        let es_desc = match it.read_scoped_batch_atom_data(size, |reader| read_es_descriptor(reader, true))? {
+        let selected_audio = it.is_selected_audio();
+        let es_desc = match it.read_scoped_batch_atom_data(size, |reader| read_es_descriptor(reader, true, selected_audio))? {
             Some(descriptor) => descriptor,
             None => {
                 let size = usize::try_from(size)
                     .map_err(|_| Error::LimitError("isomp4 (esds): atom size exceeds usize"))?;
                 let buf = it.read_boxed_slice_exact(size)?;
-                read_es_descriptor(&mut BufReader::new(&buf), false)?
+                read_es_descriptor(&mut BufReader::new(&buf), false, false)?
             }
         };
         Ok(EsdsAtom { es_desc })
     }
 }
 
-fn read_es_descriptor<R: ReadBytes>(reader: &mut R, bound_aac_config: bool) -> Result<ESDescriptor> {
+fn read_es_descriptor<R: ReadBytes>(reader: &mut R, bound_aac_config: bool, selected_audio: bool) -> Result<ESDescriptor> {
     let (tag, len) = read_object_descriptor_header(reader)?;
     if tag != ClassTag::EsDescriptor {
         return decode_error("isomp4 (esds): missing es descriptor in esds");
     }
-    if bound_aac_config {
+    if selected_audio {
+        Ok(ESDescriptor::read_with_batch_audio_prefix(reader, len)?)
+    } else if bound_aac_config {
         Ok(ESDescriptor::read_with_bounded_aac_config(reader, len)?)
     } else {
         Ok(ESDescriptor::read(reader, len)?)
@@ -186,6 +189,7 @@ mod tests {
             let mut it = AtomIterator::new(MediaSourceStream::new(Box::new(input), Default::default()), Some(length));
             if batch {
                 it.use_deferred_sample_sizes();
+                it.select_audio_metadata();
             }
             assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::Esds);
             let result = it.read_atom::<EsdsAtom>();
@@ -203,6 +207,84 @@ mod tests {
     }
 
     #[test]
+    fn legacy_deferred_reader_preserves_non_aac_dsi() -> symphonia_core::errors::Result<()> {
+        for (oti, expected) in [(0xfe, 102), (0x40, 32)] {
+            let mut data = fixture(0, 100, false);
+            data[25] = oti;
+            let length = data.len() as u64;
+            let input = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+            let mut it = AtomIterator::new(input, Some(length));
+            it.use_deferred_sample_sizes();
+            it.next_header()?.expect("esds");
+            let info = it.read_atom::<EsdsAtom>()?.es_desc.dec_config.dec_specific_info.expect("DSI");
+            assert_eq!(info.extra_data.len(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_oti_keeps_aac_profile_updates_in_batch() -> symphonia_core::errors::Result<()> {
+        use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+        let mut data = fixture(0, 128, false);
+        data[25] = 0xfe;
+        let mut ordinary_result = None;
+        for batch in [false, true] {
+            let source = MediaSourceStream::new(Box::new(Cursor::new(data.clone())), Default::default());
+            let mut it = AtomIterator::new(source, Some(data.len() as u64));
+            if batch { it.use_deferred_sample_sizes(); it.select_audio_metadata(); }
+            it.next_header()?.expect("esds");
+            let esds = it.read_atom::<EsdsAtom>()?;
+            let mut entry = AudioSampleEntry::default();
+            entry.codec_id = CODEC_ID_AAC;
+            esds.fill_audio_sample_entry(&mut entry)?;
+            assert!(entry.profile.is_some());
+            assert!(entry.channels.is_some());
+            let result = (entry.codec_id, entry.profile, entry.channels.clone());
+            if batch { assert_eq!(Some(result), ordinary_result); } else { ordinary_result = Some(result); }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_oti_after_flac_keeps_the_later_streaminfo_prefix() -> symphonia_core::errors::Result<()> {
+        use crate::atoms::FlacAtom;
+        use symphonia_common::xiph::audio::flac::StreamInfo;
+        let mut info = vec![0, 16, 0, 16, 0, 0, 0, 0, 0, 0];
+        info.extend(((48_000u64 << 44) | (15u64 << 36)).to_be_bytes());
+        info.extend([0; 16]);
+        let mut flac = 50u32.to_be_bytes().to_vec();
+        flac.extend(b"dfLa");
+        flac.extend([0, 0, 0, 0, 0, 0, 0, 34]);
+        flac.extend(&info);
+        let mut data = fixture(0, 100, false);
+        data[25] = 0xfe; // Unknown OTI does not replace the codec selected by dfLa.
+        data[43..43 + 34].copy_from_slice(&info);
+        let mut ordinary_result = None;
+        for batch in [false, true] {
+            let parse_flac = || {
+                let source = MediaSourceStream::new(Box::new(Cursor::new(flac.clone())), Default::default());
+                let mut it = AtomIterator::new(source, Some(flac.len() as u64));
+                it.next_header().unwrap_or_else(|_| panic!("dfLa header")).expect("dfLa");
+                it.read_atom::<FlacAtom>().unwrap_or_else(|_| panic!("dfLa parse"))
+            };
+            let source = MediaSourceStream::new(Box::new(Cursor::new(data.clone())), Default::default());
+            let mut it = AtomIterator::new(source, Some(data.len() as u64));
+            if batch { it.use_deferred_sample_sizes(); it.select_audio_metadata(); }
+            it.next_header()?.expect("esds");
+            let esds = it.read_atom::<EsdsAtom>()?;
+            let mut entry = AudioSampleEntry::default();
+            parse_flac().fill_audio_sample_entry(&mut entry);
+            esds.fill_audio_sample_entry(&mut entry)?;
+            let parsed = StreamInfo::read(&mut BufReader::new(entry.extra_data.as_ref().expect("DSI")))?;
+            assert_eq!(parsed.sample_rate, 48_000);
+            assert_eq!(entry.extra_data.as_ref().expect("DSI").len(), if batch { 34 } else { 102 });
+            let result = (entry.codec_id, parsed.sample_rate, parsed.bits_per_sample);
+            if batch { assert_eq!(Some(result), ordinary_result); } else { ordinary_result = Some(result); }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn batch_retains_only_the_aac_decoder_configuration_prefix()
     -> symphonia_core::errors::Result<()> {
         for (batch, tail) in [(false, 33), (true, 512 * 1024)] {
@@ -215,12 +297,13 @@ mod tests {
             );
             if batch {
                 it.use_deferred_sample_sizes();
+                it.select_audio_metadata();
             }
             assert_eq!(it.next_header()?.expect("descriptor atom").atom_type(), AtomType::Esds);
             let info = it.read_atom::<EsdsAtom>()?.es_desc.dec_config
                 .dec_specific_info.expect("fixture AAC configuration");
             assert_eq!(&info.extra_data[..2], &[0x11, 0x88]);
-            assert_eq!(info.extra_data.len(), if batch { 32 } else { 2 + tail });
+            assert_eq!(info.extra_data.len(), if batch { 34 } else { 2 + tail });
             assert_eq!(it.next_header()?.expect("following atom").atom_type(), AtomType::Free);
             if batch {
                 assert!(bytes_read.load(Ordering::Relaxed) < tail);

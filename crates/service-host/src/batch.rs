@@ -60,7 +60,10 @@ mod native_http;
 #[path = "../../api-openai/src/http.rs"]
 mod openai_http;
 
-use gigaam_audio::{ChannelAudioView, FileDecoders, ReplayAudio, ReplayError};
+use gigaam_audio::{
+    AudioContext, AudioError, AudioScratch, ChannelAudioView, FileDecoders, ReplayAudio,
+    ReplayError,
+};
 use gigaam_primitives::usize_to_f32;
 use gigaam_recognition::{ExecutionControl, ExecutionState, SpeechProbabilityDetector};
 use gigaam_transcription::{
@@ -807,13 +810,32 @@ fn run_batch<D: SpeechProbabilityDetector>(
             .preflight(context.capabilities.vad_context())
             .map_err(TranscribeError::UnsupportedCapability)?;
     }
+    let audio_control = control.clone();
+    let audio_scratch = scratch.clone();
+    let audio_context = AudioContext::new(
+        move || {
+            vad_checkpoint(&audio_control).map_err(|error| AudioError::Cancelled(error.message()))
+        },
+        move || {
+            audio_scratch
+                .create()
+                .map(|file| Box::new(file) as Box<dyn AudioScratch>)
+                .map_err(|error| AudioError::Storage(error.to_string()))
+        },
+    );
     let loaded = progress.stage(BatchStage::AudioDecode, || {
         let decoders = decoders.ok_or_else(|| {
             TranscribeError::BadRequest("audio format is unavailable on this route".into())
         })?;
         audio
-            .open(decoders.clone(), extension.as_deref())
-            .map_err(TranscribeError::BadRequest)
+            .open_with_context(decoders.clone(), extension.as_deref(), audio_context)
+            .map_err(|error| match error {
+                AudioError::Input(message) => TranscribeError::BadRequest(message),
+                AudioError::Storage(message) => {
+                    TranscribeError::Unavailable(format!("batch scratch storage: {message}"))
+                }
+                AudioError::Cancelled(message) => TranscribeError::Unavailable(message),
+            })
     })?;
     let source_rate = loaded.metadata().sample_rate().hertz();
     if !(4000..=192000).contains(&source_rate) {

@@ -164,9 +164,13 @@ A fractional window width can also alter decoder frames because every full windo
 validated shape. At 64 Hz, a 64.75-sample window with 18.25 samples of overlap gives the second
 window [46, 110), rather than the former seconds-derived [46, 111). At 16 kHz, an EOF tail
 starting at sample 481 selects frame 4 for a 160-sample hop, rather than frame 3 from the former
-seconds round trip. Public word times remain floating-point seconds and do not gain acoustic
-alignment precision. Whole-crop features, input audio, decoded words and provider workspaces
-remain separate memory costs; long-duration acceptance and bounded end-to-end storage remain open.
+seconds round trip. Public word times are floating-point seconds. Acoustic alignment has its
+own deferred work below.
+
+The supported batch file paths keep one recognition window in working memory. Source-range
+reads and temporary files cover container state, decoded audio, and completed results. Provider
+workspaces depend on the selected model and window. Temporary storage and processing time grow
+with workload. Direct library collectors can retain their complete results in memory.
 
 ### VAD and configuration
 

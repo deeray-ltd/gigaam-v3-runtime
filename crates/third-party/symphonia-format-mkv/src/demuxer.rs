@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::num::NonZero;
 
-use symphonia_core::codecs::audio::{CODEC_ID_NULL_AUDIO, well_known::CODEC_ID_VORBIS};
+use symphonia_core::codecs::audio::{CODEC_ID_NULL_AUDIO, well_known::{CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS}};
+use symphonia_core::packet::{PacketInfo, PacketVisitor};
 use symphonia_core::errors::{Error, Result, SeekErrorKind, seek_error, unsupported_error};
 use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
@@ -22,13 +23,13 @@ use symphonia_core::units::TimeBase;
 use log::{info, warn};
 
 use crate::codecs::{CodecPrivateMode, is_known_audio_track, make_track_codec_params};
-use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml};
+use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlIteratorState, EbmlSchema, ReadEbml};
 use crate::lacing::{Frame, FrameRange, extract_frames, extract_frame_ranges};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
     AttachmentsElement, AudioSeekHead, BlockGroupElement, BlockGroupRange, ChaptersElement, CuesElement, EbmlHeaderElement,
     InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement, SegmentTicks,
-    SignedTrackTicks, TagsElement, TargetTagsMap, TrackTicks, TracksElement,
+    SignedTrackTicks, SUPPORTED_DOC_TYPES, TagsElement, TargetTagsMap, TrackElement, TrackTicks, TracksElement,
 };
 
 const MKV_FORMAT_INFO: FormatInfo =
@@ -36,7 +37,7 @@ const MKV_FORMAT_INFO: FormatInfo =
 
 pub struct TrackState {
     /// The Matroska track number (Symphonia's track ID).
-    track_num: u32,
+    pub(crate) track_num: u32,
     /// The default frame duration.
     pub(crate) default_frame_duration: Option<NonZeroMatroskaTicks>,
     /// The codec delay.
@@ -69,6 +70,13 @@ pub struct MkvReader<'s> {
     batch_pcm: Option<BatchPcm>,
     batch_vorbis_prefix_len: Option<u64>,
     pending_pcm: Option<PendingPcm>,
+    packet_terminal: bool,
+    batch_tracks_checkpoint: Option<EbmlIteratorState<MkvSchema>>,
+    batch_blocks_checkpoint: Option<EbmlIteratorState<MkvSchema>>,
+    batch_multiple_tracks: bool,
+    batch_replayed: bool,
+    batch_cutoff: Option<crate::replay::ContentTermination>,
+    batch_ended: bool,
 }
 
 struct BatchPcm {
@@ -91,6 +99,12 @@ struct ClusterState {
     start: u64,
 }
 
+enum OpenMode {
+    Standard { retain_cues: bool },
+    BatchAudio,
+    BatchSelected,
+}
+
 impl<'s> MkvReader<'s> {
     pub fn try_new(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         Self::try_new_with_cues(mss, opts, true)
@@ -101,22 +115,30 @@ impl<'s> MkvReader<'s> {
         opts: FormatOptions,
         retain_cues: bool,
     ) -> Result<Self> {
-        Self::try_new_impl(mss, opts, retain_cues, false)
+        Self::try_new_impl(mss, opts, OpenMode::Standard { retain_cues })
     }
 
     /// Open seekable audio batch input with codec data for the first known audio track.
     ///
     /// Other tracks keep their timing and identifiers so interleaved blocks can be validated.
     pub fn try_new_batch_audio(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
-        Self::try_new_impl(mss, opts, false, true)
+        Self::try_new_impl(mss, opts, OpenMode::BatchAudio)
+    }
+
+    /// Open a seekable batch input with bounded state for its first known audio track.
+    /// The selected track is ready for packet reads when this constructor succeeds.
+    pub fn try_new_batch_selected_audio(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
+        Self::try_new_impl(mss, opts, OpenMode::BatchSelected)
     }
 
     fn try_new_impl(
         mss: MediaSourceStream<'s>,
         opts: FormatOptions,
-        retain_cues: bool,
-        batch_audio: bool,
+        mode: OpenMode,
     ) -> Result<Self> {
+        let retain_cues = matches!(mode, OpenMode::Standard { retain_cues: true });
+        let batch_audio = matches!(mode, OpenMode::BatchAudio | OpenMode::BatchSelected);
+        let batch_selected = matches!(mode, OpenMode::BatchSelected);
         // Get the total length of the stream, if possible.
         let (is_seekable, total_len) = (mss.is_seekable(), mss.byte_len());
 
@@ -130,11 +152,14 @@ impl<'s> MkvReader<'s> {
             return unsupported_error("mkv: batch audio requires a seekable source with known length");
         }
         let mut it = EbmlIterator::new(mss, MkvSchema, total_len, defer_blocks);
+        if batch_selected {
+            it.set_batch_audio();
+        }
 
         // Read the EBML header.
         let ebml = it.next_element::<EbmlHeaderElement>()?;
 
-        if !matches!(ebml.doc_type.as_str(), "matroska" | "webm") {
+        if !SUPPORTED_DOC_TYPES.contains(&ebml.doc_type.as_str()) {
             return unsupported_error("mkv: not a matroska / webm file");
         }
 
@@ -148,6 +173,7 @@ impl<'s> MkvReader<'s> {
         it.push_element()?;
 
         let mut segment_tracks = None;
+        let mut batch_tracks = None;
         let mut info = None;
         let mut cues = None;
         let mut current_cluster = None;
@@ -176,7 +202,11 @@ impl<'s> MkvReader<'s> {
                     }
                 }
                 MkvElement::Tracks => {
-                    segment_tracks = Some(it.read_master_element::<TracksElement>()?);
+                    if batch_selected {
+                        batch_tracks = Some(Self::scan_batch_tracks(&mut it)?);
+                    } else {
+                        segment_tracks = Some(it.read_master_element::<TracksElement>()?);
+                    }
                 }
                 MkvElement::Info => {
                     info = Some(it.read_master_element::<InfoElement>()?);
@@ -247,7 +277,11 @@ impl<'s> MkvReader<'s> {
                 // position against the element type asked to be read.
                 match element_type {
                     MkvElement::Tracks => {
-                        segment_tracks = Some(it.read_master_element::<TracksElement>()?);
+                        if batch_selected {
+                            batch_tracks = Some(Self::scan_batch_tracks(&mut it)?);
+                        } else {
+                            segment_tracks = Some(it.read_master_element::<TracksElement>()?);
+                        }
                     }
                     MkvElement::Info => {
                         info = Some(it.read_master_element::<InfoElement>()?);
@@ -278,8 +312,9 @@ impl<'s> MkvReader<'s> {
             }
         }
 
-        let segment_tracks =
-            segment_tracks.ok_or(Error::DecodeError("mkv: missing Tracks element"))?;
+        if segment_tracks.is_none() && batch_tracks.is_none() {
+            return Err(Error::DecodeError("mkv: missing Tracks element"));
+        }
 
         // If seekable, seek to the start of the first cluster, if known, or the start of the
         // segment. If unseekable, the element iterator is already positioned at the start of the
@@ -298,7 +333,9 @@ impl<'s> MkvReader<'s> {
         // Create a hashmap of all per-target tags (edition, chapter, & attachment tags).
         let mut per_target_tags: TargetTagsMap = Default::default();
 
-        segment_tracks.get_target_uids(&mut per_target_tags);
+        if let Some(segment_tracks) = &segment_tracks {
+            segment_tracks.get_target_uids(&mut per_target_tags);
+        }
 
         if let Some(chapters) = &chapters {
             chapters.get_target_uids(&mut per_target_tags);
@@ -312,7 +349,7 @@ impl<'s> MkvReader<'s> {
 
         // Post-process all tag elements into metadata revisions, while also collecting per-target
         // tags.
-        let is_video = segment_tracks.tracks.as_ref().iter().any(|t| t.video.is_some());
+        let is_video = segment_tracks.as_ref().is_some_and(|tracks| tracks.tracks.iter().any(|t| t.video.is_some()));
         for tag in tags {
             metadata.push(tag.into_metadata(&mut per_target_tags, is_video));
         }
@@ -340,8 +377,11 @@ impl<'s> MkvReader<'s> {
         let mut tracks = Vec::new();
         let mut track_states = HashMap::new();
         let mut selected_audio = false;
+        let mut chosen_track_id = None;
+        let mut batch_multiple_tracks = false;
+        let mut saw_track = false;
 
-        for track in segment_tracks.tracks {
+        let mut process_track = |track: TrackElement, it: &mut EbmlIterator<MediaSourceStream<'s>, MkvSchema>| -> Result<()> {
             // The track's timebase is scaled by the track timestamp scale.
             let track_time_base = time_base
                 .scale(track.track_timestamp_scale)
@@ -372,8 +412,13 @@ impl<'s> MkvReader<'s> {
 
             tr.with_flags(track.flags);
 
+            if saw_track { batch_multiple_tracks = true; }
+            saw_track = true;
             let private_mode = if batch_audio && (selected_audio || !is_known_audio_track(&track)) {
                 CodecPrivateMode::Omit
+            }
+            else if batch_audio {
+                CodecPrivateMode::BatchSelected
             }
             else if defer_blocks && !selected_audio {
                 CodecPrivateMode::CompactVorbisSetup
@@ -381,14 +426,43 @@ impl<'s> MkvReader<'s> {
             else {
                 CodecPrivateMode::Full
             };
-            if let Some(codec_params) = make_track_codec_params(track, &mut it, private_mode)? {
-                selected_audio |= codec_params.audio().is_some_and(|p| p.codec != CODEC_ID_NULL_AUDIO);
+            let mut selected_here = false;
+            if let Some(codec_params) = make_track_codec_params(track, it, private_mode)? {
+                selected_here = !selected_audio && codec_params.audio().is_some_and(|p| p.codec != CODEC_ID_NULL_AUDIO);
+                if selected_here {
+                    selected_audio = true;
+                    chosen_track_id = Some(state.track_num);
+                }
                 tr.with_codec_params(codec_params);
             }
 
-            tracks.push(tr);
-            track_states.insert(state.track_num, state);
+            if !batch_selected || selected_here {
+                tracks.push(tr);
+            }
+            if !batch_selected || chosen_track_id == Some(state.track_num) {
+                track_states.insert(state.track_num, state);
+            }
+            Ok(())
+        };
+        if let Some(checkpoint) = &batch_tracks {
+            let saved = it.save_state();
+            it.restore_state(checkpoint.clone())?;
+            it.push_element()?;
+            while let Some(header) = it.next_header()? {
+                if header.element_type() == MkvElement::TrackEntry {
+                    let track = it.read_master_element::<TrackElement>()?;
+                    process_track(track, &mut it)?;
+                }
+            }
+            it.pop_element()?;
+            it.restore_state(saved)?;
+        } else if let Some(segment_tracks) = segment_tracks {
+            for track in segment_tracks.tracks {
+                process_track(track, &mut it)?;
+            }
         }
+
+        let batch_blocks_checkpoint = batch_selected.then(|| it.save_state());
 
         // Populate media information.
         let mut media_info = MediaInfo::new();
@@ -399,7 +473,7 @@ impl<'s> MkvReader<'s> {
             media_info.with_duration(Duration::new(duration.get().round() as u64));
         }
 
-        Ok(Self {
+        let mut reader = Self {
             iter: it,
             media_info,
             tracks,
@@ -417,12 +491,70 @@ impl<'s> MkvReader<'s> {
             batch_pcm: None,
             batch_vorbis_prefix_len: None,
             pending_pcm: None,
-        })
+            packet_terminal: false,
+            batch_tracks_checkpoint: batch_tracks,
+            batch_blocks_checkpoint,
+            batch_multiple_tracks,
+            batch_replayed: false,
+            batch_cutoff: None,
+            batch_ended: false,
+        };
+        if batch_selected {
+            if let Some(track) = reader.first_track_known_codec(symphonia_core::formats::TrackType::Audio) {
+                reader.select_for_batch(track.id)?;
+            }
+        }
+        Ok(reader)
+    }
+
+    fn scan_batch_tracks(
+        it: &mut EbmlIterator<MediaSourceStream<'s>, MkvSchema>,
+    ) -> Result<EbmlIteratorState<MkvSchema>> {
+        let checkpoint = it.save_state();
+        it.push_element()?;
+        while let Some(header) = it.next_header()? {
+            if header.element_type() == MkvElement::TrackEntry {
+                let _ = it.read_master_element::<TrackElement>()?;
+            }
+        }
+        it.pop_element()?;
+        Ok(checkpoint)
+    }
+
+    fn prepare_batch_replay(&mut self) -> Result<()> {
+        if self.batch_tracks_checkpoint.is_none() || !self.batch_multiple_tracks || self.batch_replayed { return Ok(()); }
+        let tracks = self.batch_tracks_checkpoint.as_ref().ok_or(Error::DecodeError("mkv: missing batch tracks checkpoint"))?.clone();
+        let blocks = self.batch_blocks_checkpoint.as_ref().ok_or(Error::DecodeError("mkv: missing batch blocks checkpoint"))?.clone();
+        let time_base = self.media_info.time_base.ok_or(Error::DecodeError("mkv: missing timebase"))?;
+        self.packet_terminal = true;
+        let mut after = None;
+        let mut cutoff: Option<crate::replay::ContentTermination> = None;
+        loop {
+            let walk = crate::replay::next_block_id(&mut self.iter, &blocks, after)?;
+            if let Some(event) = walk.terminal {
+                if cutoff.as_ref().is_none_or(|old| event.key() < old.key()) { cutoff = Some(event); }
+            }
+            let Some(id) = walk.next else { break };
+            let state = crate::replay::effective_track_state(&mut self.iter, &tracks, id, time_base)?;
+            if let Some(event) = crate::replay::validate_block_id(&mut self.iter, &blocks, id, state)? {
+                if cutoff.as_ref().is_none_or(|old| event.key() < old.key()) { cutoff = Some(event); }
+            }
+            if id == u32::MAX { break; }
+            after = Some(id);
+        }
+        self.batch_cutoff = cutoff;
+        self.batch_replayed = true;
+        self.packet_terminal = false;
+        Ok(())
     }
 
     /// Selects the first usable audio track for seekable batch consumption.
     pub fn select_for_batch(&mut self, track_id: u32) -> Result<()> {
         use symphonia_core::formats::TrackType;
+        if self.packet_terminal {
+            return Err(Error::IoError(std::io::Error::other("mkv: packet reader is terminal")));
+        }
+        if self.batch_tracks_checkpoint.is_some() && self.selected_track == Some(track_id) { return Ok(()); }
         if !self.defer_blocks || self.pending_pcm.is_some() {
             return Err(Error::DecodeError("mkv: batch selection requires seekable batch input"));
         }
@@ -439,6 +571,7 @@ impl<'s> MkvReader<'s> {
             .and_then(|params| params.extra_data.as_deref())
             .and_then(crate::vorbis::audio_packet_prefix_len);
         self.selected_track = Some(track_id);
+        self.prepare_batch_replay()?;
         Ok(())
     }
 
@@ -640,6 +773,7 @@ impl<'s> MkvReader<'s> {
     }
 
     fn next_element(&mut self) -> Result<bool> {
+        if self.batch_ended { return Ok(false); }
         match self.iter.next_header()? {
             None => {
                 // The EBML iterator has consumed all child elements at the current level of the
@@ -660,6 +794,13 @@ impl<'s> MkvReader<'s> {
                 self.iter.pop_element()?;
             }
             Some(child) => {
+                if self.batch_cutoff.as_ref().is_some_and(|event| child.pos() >= event.position) {
+                    let event = self.batch_cutoff.take().expect("cutoff was just checked");
+                    return match event.error {
+                        Some(error) => Err(error),
+                        None => { self.batch_ended = true; Ok(false) }
+                    };
+                }
                 match child.element_type() {
                     // Cluster element.
                     MkvElement::Cluster => {
@@ -702,6 +843,15 @@ impl<'s> MkvReader<'s> {
                                 (group.start, group.len, group.duration)
                             };
                             let end = start.checked_add(len).ok_or(Error::DecodeError("mkv: block end overflow"))?;
+                            if self.batch_replayed {
+                                let id = self.iter.with_replay_range(start, len, |mut reader| {
+                                    u32::try_from(crate::ebml::read_unsigned_vint(&mut reader)?)
+                                        .map_err(|_| Error::DecodeError("mkv: track number exceeds u32"))
+                                })?;
+                                if self.selected_track.is_some_and(|selected| selected != id) {
+                                    return Ok(true);
+                                }
+                            }
                             let ranges = &mut self.frame_ranges;
                             let tracks = &self.track_states;
                             return self.iter.with_binary_range(start, len, |reader| {
@@ -786,6 +936,9 @@ impl FormatReader for MkvReader<'_> {
     }
 
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
+        if self.packet_terminal {
+            return Err(Error::IoError(std::io::Error::other("mkv: packet reader is terminal")));
+        }
         if !self.retain_cues || self.tracks.is_empty() {
             return seek_error(SeekErrorKind::Unseekable);
         }
@@ -825,6 +978,10 @@ impl FormatReader for MkvReader<'_> {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.packet_terminal {
+            return Err(Error::IoError(std::io::Error::other("mkv: packet reader is terminal")));
+        }
+        let result = (|| {
         loop {
             if self.pending_pcm.is_some() {
                 return self.next_pcm_packet().map(Some);
@@ -870,6 +1027,55 @@ impl FormatReader for MkvReader<'_> {
             if !self.next_element()? {
                 // Reached the end of stream.
                 return Ok(None);
+            }
+        }
+        })();
+        if self.batch_tracks_checkpoint.is_some() && matches!(&result, Err(Error::IoError(_))) {
+            self.packet_terminal = true;
+        }
+        result
+    }
+
+    fn next_packet_with(&mut self, visitor: &mut dyn PacketVisitor) -> Result<bool> {
+        if self.packet_terminal {
+            return Err(Error::IoError(std::io::Error::other("mkv: packet reader is terminal")));
+        }
+        let ranged = self.batch_tracks_checkpoint.is_some() && self.selected_track.is_some() && self
+            .first_track_known_codec(symphonia_core::formats::TrackType::Audio)
+            .and_then(|track| track.codec_params.as_ref())
+            .and_then(|params| params.audio())
+            .is_some_and(|audio| matches!(audio.codec, CODEC_ID_AAC | CODEC_ID_FLAC | CODEC_ID_MP3));
+        if !ranged {
+            return match self.next_packet()? {
+                Some(packet) => { visitor.visit_owned(packet)?; Ok(true) }
+                None => Ok(false),
+            };
+        }
+        loop {
+            if let Some(frame) = self.frame_ranges.pop_front() {
+                if self.selected_track.is_some_and(|selected| selected != frame.track_num) {
+                    continue;
+                }
+                let info = PacketInfo::new(frame.track_num, frame.pts.into_ts(), frame.dur.into_dur());
+                // A panic may leave the physical cursor inside the packet. Keep the
+                // reader terminal until both the packet and structural restore finish.
+                self.packet_terminal = true;
+                let result = self.iter.visit_packet_range(frame.start, frame.len, info, visitor);
+                if !matches!(&result, Err(Error::IoError(_))) {
+                    self.packet_terminal = false;
+                }
+                result?;
+                return Ok(true);
+            }
+            match self.next_element() {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    if matches!(error, Error::IoError(_)) {
+                        self.packet_terminal = true;
+                    }
+                    return Err(error);
+                }
             }
         }
     }

@@ -84,7 +84,11 @@ impl Atom for SidxAtom {
             // Ignore SAP
             let _ = it.read_u32()?;
 
-            references.push(SidxReference { reference_type, reference_size, subsegment_duration });
+            // Batch playback uses only the accumulated duration. Still parse each
+            // reference so truncation and the duration checks remain observable.
+            if !it.is_batch() {
+                references.push(SidxReference { reference_type, reference_size, subsegment_duration });
+            }
         }
 
         Ok(SidxAtom {
@@ -95,5 +99,50 @@ impl Atom for SidxAtom {
             references,
             total_duration,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use symphonia_core::io::MediaSourceStream;
+
+    fn parse(batch: bool, truncate: bool) -> Result<SidxAtom> {
+        let mut bytes = Vec::new();
+        bytes.extend(56u32.to_be_bytes());
+        bytes.extend(b"sidx");
+        bytes.extend(0u32.to_be_bytes()); // version and flags
+        bytes.extend(7u32.to_be_bytes());
+        bytes.extend(48_000u32.to_be_bytes());
+        bytes.extend(0u32.to_be_bytes()); // earliest presentation time
+        bytes.extend(0u32.to_be_bytes()); // first offset
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend(2u16.to_be_bytes());
+        for (reference, duration) in [(0x8000_0003u32, 12u32), (9, 34)] {
+            bytes.extend(reference.to_be_bytes());
+            bytes.extend(duration.to_be_bytes());
+            bytes.extend(0u32.to_be_bytes());
+        }
+        if truncate { bytes.truncate(bytes.len() - 1); }
+        // Preserve the declared extent to exercise a physical short read.
+        let len = 56;
+        let input = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut it = AtomIterator::new(input, Some(len));
+        if batch { it.use_deferred_sample_sizes(); }
+        it.next_header()?.expect("sidx header");
+        it.read_atom::<SidxAtom>()
+    }
+
+    #[test]
+    fn batch_validates_references_without_retaining_them() {
+        let ordinary = parse(false, false).unwrap_or_else(|_| panic!("ordinary sidx parse"));
+        let batch = parse(true, false).unwrap_or_else(|_| panic!("batch sidx parse"));
+        assert_eq!(ordinary.references.len(), 2);
+        assert!(batch.references.is_empty());
+        assert_eq!((batch.reference_id, batch.timescale, batch.total_duration),
+                   (ordinary.reference_id, ordinary.timescale, ordinary.total_duration));
+        assert_eq!(batch.total_duration, 46);
+        assert!(parse(true, true).is_err());
     }
 }

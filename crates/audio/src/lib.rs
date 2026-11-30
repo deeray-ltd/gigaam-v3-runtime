@@ -14,6 +14,7 @@
 //! depend on recognition, transcription, service, CLI, provider, or ONNX Runtime types.
 
 mod channel_analysis;
+mod context;
 mod contracts;
 mod decoded_input;
 mod fft;
@@ -25,6 +26,7 @@ mod replay;
 mod resampling;
 
 pub use channel_analysis::channel_correlation;
+pub use context::{AudioContext, AudioError, AudioScratch};
 pub use contracts::{
     ChannelAudio, ChannelAudioView, ChannelCount, DecodedAudio, EncodedAudio, FeatureMatrix,
     FeatureMatrixView, FrontendMode, SampleFormat, SampleRate,

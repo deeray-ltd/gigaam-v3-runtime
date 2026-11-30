@@ -155,14 +155,17 @@ is unchanged.
 | 503 | Admission overload or draining, worker failure, a worker queue wait exceeding 60 seconds, or an operational transcription failure. |
 | 504 | The processing deadline expired. |
 
-HTTP batch uploads, decoded audio, intermediate results, and completed response bodies use
-private temporary files. `ASR_BATCH_SCRATCH_DIR` selects an existing trusted writable directory;
+HTTP batch uploads, decoded audio, intermediate results, format state stored on disk, and
+completed response bodies use private temporary files. `ASR_BATCH_SCRATCH_DIR` selects an
+existing trusted writable directory;
 the system temporary directory is the default. `ASR_BATCH_SCRATCH_MAX_BYTES` limits the
 logical bytes held by one service instance, defaults to 8 GiB, and must be positive. Storage
 exhaustion or I/O failure is an operational refusal. Files are unlinked after creation and
 released when their owners close. Completed responses hold separate delivery capacity until
-sent or dropped; if it is exhausted, new batch delivery is refused. Container parsers may
-retain format-specific indexes, so this does not establish a duration-independent memory bound.
+sent or dropped. If it is exhausted, new batch delivery is refused. The file path reads input
+in bounded portions and recognizes one window at a time. Its working memory depends on the
+selected model, window, channel and codec geometry, and configured concurrency. Processing time
+and temporary storage can grow with the recording, transcript, and container structure.
 
 A recognition call waits at most 60 seconds to start once its decoder worker queue accepts
 it; that queue-wait expiry returns 503. The separate whole-request processing deadline,
@@ -439,13 +442,15 @@ asr dialog FILE [--model DIR] [--variant ID] [--ep cpu|cuda|tensorrt] [--ort-dyl
 | vad | threshold is 0.5; neg-threshold is 0.35; both are finite in 0 through 1 and neg-threshold cannot exceed threshold; min-speech-ms and min-silence-ms default to 250 and 100; speech-pad-ms defaults to 30. All durations accept finite nonnegative fractional milliseconds, including zero. Without --channels only physical channel 0 is processed; explicit selection accepts all or unique comma-separated zero-based physical indices. |
 | dialog | turn-gap is 0.8 seconds and positive; horizon is 5 seconds; --no-dedup disables offline dialog deduplication; backchannel-max-ms defaults to 0 and is nonnegative. All streaming policy controls below are supported. |
 
-`transcribe` uses temporary storage for decoded model-rate audio and intermediate results.
+`transcribe` uses temporary storage for decoded model-rate audio, intermediate results, and
+format state that needs persistent access while reading the source.
 `ASR_BATCH_SCRATCH_DIR` selects an existing writable directory; when omitted, the system
 temporary directory is used. `ASR_BATCH_SCRATCH_MAX_BYTES` sets a positive byte limit shared
 by the command's temporary files and defaults to 8 GiB. Files are unlinked after creation
 and released when their owners close. The directory and accounts able to replace its entries
-must be trusted. Storage exhaustion or I/O failure fails the command. Container decoders may
-retain format-specific indexes, so this does not bound all memory independently of input length.
+must be trusted. Storage exhaustion or I/O failure fails the command. As with HTTP batch,
+working memory depends on the selected processing geometry, while disk use and processing
+time can grow with the input.
 
 ### Streaming CLI policy
 

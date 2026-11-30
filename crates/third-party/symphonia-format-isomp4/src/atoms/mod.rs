@@ -608,6 +608,7 @@ pub struct AtomIterator<R: ReadAtom> {
     /// The length of the container, if known.
     len: Option<u64>,
     defer_sample_sizes: bool,
+    selected_audio: bool,
     raw_resume: Option<u64>,
 }
 
@@ -616,12 +617,24 @@ impl<R: ReadAtom> AtomIterator<R> {
     pub(crate) fn new(reader: R, len: Option<u64>) -> Self {
         let stack = Vec::with_capacity(MAX_ITERATION_DEPTH);
         AtomIterator {
-            reader, stack, pending: None, len, defer_sample_sizes: false, raw_resume: None,
+            reader, stack, pending: None, len, defer_sample_sizes: false, selected_audio: false, raw_resume: None,
         }
     }
 
     pub(crate) fn use_deferred_sample_sizes(&mut self) {
         self.defer_sample_sizes = self.len.is_some();
+    }
+
+    pub(crate) fn select_audio_metadata(&mut self) {
+        self.selected_audio = true;
+    }
+
+    pub(crate) fn is_selected_audio(&self) -> bool {
+        self.selected_audio
+    }
+
+    pub(crate) fn is_batch(&self) -> bool {
+        self.defer_sample_sizes
     }
 
     /// Seekable batch mode does not expose user metadata to the transcription caller.
@@ -921,6 +934,91 @@ impl<R: ReadAtom> AtomIterator<R> {
         }
     }
 
+    /// Re-read the children of an already parsed atom without disturbing the
+    /// structural iterator. Both source operation and restoration errors survive.
+    pub(crate) fn replay_children<T>(
+        &mut self,
+        header: &AtomHeader,
+        visit: impl FnOnce(&mut AtomIterator<&mut R>) -> Result<T>,
+    ) -> Result<T>
+    where R: MediaSource {
+        let end = header.end().or(self.len).ok_or(AtomError::UnexpectedEndOfAtom)?;
+        self.replay_range_with_parents(header.data_pos(), end, &[*header], visit)
+    }
+
+    pub(crate) fn replay_children_with_ancestor<T>(
+        &mut self, ancestor: &AtomHeader, header: &AtomHeader,
+        visit: impl FnOnce(&mut AtomIterator<&mut R>) -> Result<T>,
+    ) -> Result<T>
+    where R: MediaSource {
+        let end = header.end().or(self.len).ok_or(AtomError::UnexpectedEndOfAtom)?;
+        self.replay_range_with_parents(header.data_pos(), end, &[*ancestor, *header], visit)
+    }
+
+    /// Re-read a bounded sequence of top-level atoms and restore structural state.
+    pub(crate) fn replay_range<T>(
+        &mut self, start: u64, end: u64,
+        visit: impl FnOnce(&mut AtomIterator<&mut R>) -> Result<T>,
+    ) -> Result<T>
+    where R: MediaSource {
+        self.replay_range_with_parents(start, end, &[], visit)
+    }
+
+    fn replay_range_with_parents<T>(
+        &mut self, start: u64, end: u64, parents: &[AtomHeader],
+        visit: impl FnOnce(&mut AtomIterator<&mut R>) -> Result<T>,
+    ) -> Result<T>
+    where R: MediaSource {
+        if start > end || self.len.is_none_or(|len| end > len) {
+            return Err(AtomError::UnexpectedEndOfAtom);
+        }
+        let previous = self.reader.pos();
+        let selected_audio = self.selected_audio;
+        let operation = self.seek_reader(start).and_then(|()| {
+            let mut cursor = AtomIterator::new(&mut self.reader, Some(end));
+            cursor.use_deferred_sample_sizes();
+            if selected_audio { cursor.select_audio_metadata(); }
+            cursor.stack.extend_from_slice(parents);
+            visit(&mut cursor)
+        });
+        let restore = self.seek_reader(previous);
+        match (operation, restore) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(operation), Err(restore)) => {
+                let paired = symphonia_core::packet::complete_packet_range(
+                    Err(operation.into()), Err(restore.into()));
+                Err(paired.expect_err("both operations failed").into())
+            }
+        }
+    }
+
+    pub(crate) fn ensure_header_seekback(&mut self) {
+        self.reader.ensure_seekback_buffer(16);
+    }
+
+    pub(crate) fn next_header_start(&self) -> u64 {
+        self.pending.as_ref().and_then(AtomHeader::end).unwrap_or_else(|| self.reader.pos())
+    }
+
+    /// Confirm that a failed extended header is short at the declared end,
+    /// rather than a physical short read before that end.
+    pub(crate) fn truncated_extended_header_at_end(&mut self, start: u64, end: u64) -> Result<bool> {
+        let Some(available) = end.checked_sub(start) else { return Ok(false) };
+        if !(8..16).contains(&available) { return Ok(false); }
+        if self.reader.seek_buffered(start) != start { return Ok(false); }
+        let mut header = [0u8; 8];
+        ReadBytes::read_buf_exact(&mut self.reader, &mut header)?;
+        if u32::from_be_bytes(header[..4].try_into().expect("fixed header")) != 1 { return Ok(false); }
+        let mut tail = [0u8; 7];
+        ReadBytes::read_buf_exact(&mut self.reader, &mut tail[..(available - 8) as usize])?;
+        Ok(true)
+    }
+
+    pub(crate) fn structural_position(&self) -> u64 {
+        self.pending.as_ref().map(AtomHeader::pos).unwrap_or_else(|| self.reader.pos())
+    }
+
     pub(crate) fn next_deferred_run(
         &mut self, position: u64, end: u64,
     ) -> Result<Option<(TrunAtom, u64)>>
@@ -935,9 +1033,11 @@ impl<R: ReadAtom> AtomIterator<R> {
             }
             return Err(error);
         }
+        let selected_audio = self.selected_audio;
         let parsed: Result<Option<(TrunAtom, u64)>> = (|| {
             let mut cursor = AtomIterator::new(&mut self.reader, Some(end));
             cursor.use_deferred_sample_sizes();
+            if selected_audio { cursor.select_audio_metadata(); }
             while let Some(header) = cursor.next_header()? {
                 if header.atom_type() == AtomType::TrackFragmentRun {
                     let next = header.end().ok_or(AtomError::UnexpectedEndOfAtom)?;
@@ -961,6 +1061,28 @@ impl<R: ReadAtom> AtomIterator<R> {
             return Err(AtomError::UnexpectedEndOfAtom);
         }
         Ok(())
+    }
+
+    /// Visit a source-backed packet, preserving the structural resume position.
+    pub(crate) fn visit_packet_at(
+        &mut self,
+        pos: u64,
+        len: u64,
+        info: symphonia_core::packet::PacketInfo,
+        visitor: &mut dyn symphonia_core::packet::PacketVisitor,
+    ) -> symphonia_core::errors::Result<()>
+    where R: MediaSource {
+        self.validate_packet_extent(pos, len).map_err(symphonia_core::errors::Error::from)?;
+        let resume = *self.raw_resume.get_or_insert_with(|| self.reader.pos());
+        let result = self.seek_reader(pos)
+            .map_err(symphonia_core::errors::Error::from)
+            .and_then(|()| symphonia_core::packet::visit_packet_range(&mut self.reader, len, info, visitor));
+        if result.is_ok() {
+            return result;
+        }
+        let restore = self.seek_reader(resume).map_err(symphonia_core::errors::Error::from);
+        if restore.is_ok() { self.raw_resume = None; }
+        symphonia_core::packet::complete_packet_range(result, restore)
     }
 
     pub(crate) fn read_packet_at(&mut self, pos: u64, len: usize) -> Result<Box<[u8]>>
@@ -1260,6 +1382,120 @@ mod positional_read_tests {
         let input = FailingSource { data: Cursor::new(data), fail: Arc::clone(&fail) };
         let source = MediaSourceStream::new(Box::new(input), Default::default());
         (AtomIterator::new(source, Some(length)), fail)
+    }
+
+    struct PrefixVisitor { fail: bool }
+
+    impl symphonia_core::packet::PacketVisitor for PrefixVisitor {
+        fn visit_owned(&mut self, _: symphonia_core::packet::Packet) -> symphonia_core::errors::Result<()> {
+            unreachable!()
+        }
+        fn visit_range(&mut self, _: symphonia_core::packet::PacketInfo,
+            data: &mut dyn symphonia_core::io::FinitePacketInput) -> symphonia_core::errors::Result<()> {
+            assert_eq!(data.read_byte()?, 0x5a);
+            if self.fail { return Err(symphonia_core::errors::Error::DecodeError("visitor failure")); }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packet_range_drains_and_preserves_structural_resume() -> symphonia_core::errors::Result<()> {
+        use symphonia_core::units::{Duration, Timestamp};
+        let info = symphonia_core::packet::PacketInfo::new(7, Timestamp::ZERO, Duration::ZERO);
+        let (mut it, _) = iterator();
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::FileType);
+        it.skip_atom()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::MediaData);
+        it.visit_packet_at(100_000, 64, info, &mut PrefixVisitor { fail: false })?;
+        it.seek_atom_end()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::Free);
+
+        let (mut it, _) = iterator();
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::FileType);
+        it.skip_atom()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::MediaData);
+        assert!(it.visit_packet_at(100_000, 64, info, &mut PrefixVisitor { fail: true }).is_err());
+        it.seek_atom_end()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::Free);
+        Ok(())
+    }
+
+    struct FailDrain(Arc<AtomicBool>);
+
+    impl symphonia_core::packet::PacketVisitor for FailDrain {
+        fn visit_owned(&mut self, _: symphonia_core::packet::Packet) -> symphonia_core::errors::Result<()> {
+            unreachable!()
+        }
+        fn visit_range(&mut self, _: symphonia_core::packet::PacketInfo,
+            data: &mut dyn symphonia_core::io::FinitePacketInput) -> symphonia_core::errors::Result<()> {
+            assert_eq!(data.read_byte()?, 0x5a);
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packet_range_reports_physical_failure_during_drain() -> symphonia_core::errors::Result<()> {
+        use symphonia_core::units::{Duration, Timestamp};
+        let info = symphonia_core::packet::PacketInfo::new(7, Timestamp::ZERO, Duration::ZERO);
+        let (mut it, fail) = iterator();
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::FileType);
+        it.skip_atom()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::MediaData);
+        let result = it.visit_packet_at(100_000, 80_000, info, &mut FailDrain(Arc::clone(&fail)));
+        assert!(matches!(result, Err(symphonia_core::errors::Error::IoError(_))));
+        fail.store(false, Ordering::SeqCst);
+        it.seek_atom_end()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::Free);
+        Ok(())
+    }
+
+    struct SeekFailSource { data: Cursor<Vec<u8>>, fail: Arc<AtomicBool> }
+    impl Read for SeekFailSource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.data.read(buf) }
+    }
+    impl Seek for SeekFailSource {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.fail.load(Ordering::SeqCst) { return Err(io::Error::other("injected restore failure")); }
+            self.data.seek(pos)
+        }
+    }
+    impl MediaSource for SeekFailSource {
+        fn is_seekable(&self) -> bool { true }
+        fn byte_len(&self) -> Option<u64> { Some(self.data.get_ref().len() as u64) }
+    }
+    struct FailOperationAndRestore(Arc<AtomicBool>);
+    impl symphonia_core::packet::PacketVisitor for FailOperationAndRestore {
+        fn visit_owned(&mut self, _: symphonia_core::packet::Packet) -> symphonia_core::errors::Result<()> { unreachable!() }
+        fn visit_range(&mut self, _: symphonia_core::packet::PacketInfo,
+            data: &mut dyn symphonia_core::io::FinitePacketInput) -> symphonia_core::errors::Result<()> {
+            assert_eq!(data.read_byte()?, 0x5a);
+            self.0.store(true, Ordering::SeqCst);
+            Err(symphonia_core::errors::Error::DecodeError("injected operation failure"))
+        }
+    }
+    #[test]
+    fn packet_range_keeps_both_operation_and_restore_errors() -> symphonia_core::errors::Result<()> {
+        use symphonia_core::units::{Duration, Timestamp};
+        let mut data = Vec::new();
+        data.extend(8u32.to_be_bytes()); data.extend(b"ftyp");
+        data.extend(200_008u32.to_be_bytes()); data.extend(b"mdat");
+        data.extend(std::iter::repeat_n(0x5a, 200_000));
+        let len = data.len() as u64;
+        let fail = Arc::new(AtomicBool::new(false));
+        let source = SeekFailSource { data: Cursor::new(data), fail: Arc::clone(&fail) };
+        let mut it = AtomIterator::new(MediaSourceStream::new(Box::new(source), Default::default()), Some(len));
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::FileType);
+        it.skip_atom()?;
+        assert_eq!(it.next_header()?.unwrap().atom_type(), AtomType::MediaData);
+        let info = symphonia_core::packet::PacketInfo::new(1, Timestamp::ZERO, Duration::ZERO);
+        let error = it.visit_packet_at(100_000, 64, info, &mut FailOperationAndRestore(fail)).unwrap_err();
+        let symphonia_core::errors::Error::IoError(error) = error else { panic!("expected paired I/O error") };
+        let pair = error.get_ref().and_then(|cause| cause.downcast_ref::<symphonia_core::packet::PacketRestoreError>())
+            .expect("paired operation and restore errors");
+        assert!(matches!(pair.operation, symphonia_core::errors::Error::DecodeError("injected operation failure")));
+        assert!(matches!(pair.restore, symphonia_core::errors::Error::IoError(_)));
+        Ok(())
     }
 
     #[test]

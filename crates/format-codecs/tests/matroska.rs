@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 
-use gigaam_audio::{FileDecoderProvider, FileDecoders};
+use gigaam_audio::{AudioContext, AudioError, FileDecoderProvider, FileDecoders};
 use std::{
     io::{self, Cursor, Read, Seek, SeekFrom},
     num::NonZeroUsize,
@@ -32,6 +32,76 @@ impl Seek for CountedSource {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.cursor.seek(position)
     }
+}
+
+#[test]
+fn batch_probe_skips_id3_frames_after_junk_and_keeps_matroska_pcm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = FileDecoders::new(vec![Arc::new(gigaam_format_codecs::Containers)])?;
+    let wave = include_bytes!("fixtures/vorbis-sine.mkv");
+    let expected = registry
+        .open(Box::new(Cursor::new(wave)), Some("mkv"))?
+        .collect_remaining()?;
+
+    // A valid ID3v2.3 text frame put before an independently decoded Matroska file.
+    // The junk makes the metadata visible to format probing instead of the leading-tag reader.
+    let payload = 1024 * 1024;
+    let frame_len = u32::try_from(payload + 1)?;
+    let tag_len = frame_len + 10;
+    let mut bytes = b"leading junkID3\x03\x00\x00".to_vec();
+    for shift in [21, 14, 7, 0] {
+        bytes.push(u8::try_from((tag_len >> shift) & 127)?);
+    }
+    bytes.extend_from_slice(b"TIT2");
+    bytes.extend_from_slice(&frame_len.to_be_bytes());
+    bytes.extend_from_slice(&[0, 0, 0]);
+    bytes.resize(bytes.len() + payload, b'A');
+    bytes.extend_from_slice(wave);
+
+    let bytes_read = Arc::new(AtomicUsize::new(0));
+    let source = CountedSource {
+        cursor: Cursor::new(bytes),
+        bytes_read: bytes_read.clone(),
+    };
+    let result = registry
+        .open_with_context(Box::new(source), Some("mkv"), AudioContext::default())?
+        .collect_remaining()?;
+    assert_eq!(expected, result);
+    assert!(bytes_read.load(Ordering::Relaxed) < payload);
+    Ok(())
+}
+
+#[test]
+fn probe_preserves_a_typed_source_failure_when_a_format_cannot_be_found() {
+    struct FailingProbeSource {
+        source: Cursor<[u8; 4]>,
+        length_was_checked: bool,
+    }
+    impl Read for FailingProbeSource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.length_was_checked && buf.len() > 3 {
+                return Err(AudioError::Storage("backing read failed".into()).into_io());
+            }
+            self.source.read(buf)
+        }
+    }
+    impl Seek for FailingProbeSource {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.length_was_checked |= matches!(position, SeekFrom::End(0));
+            self.source.seek(position)
+        }
+    }
+
+    let registry = FileDecoders::new(vec![Arc::new(gigaam_format_codecs::Containers)])
+        .expect("one container provider is unambiguous");
+    let source = FailingProbeSource {
+        source: Cursor::new(*b"junk"),
+        length_was_checked: false,
+    };
+    let result = registry.open_with_context(Box::new(source), None, AudioContext::default());
+    assert!(
+        matches!(result, Err(AudioError::Storage(message)) if message == "backing read failed")
+    );
 }
 
 fn element(id: &[u8], payload: Vec<u8>) -> Result<Vec<u8>, String> {

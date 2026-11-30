@@ -18,4 +18,4 @@ mod demuxer;
 mod fp;
 mod stream;
 
-pub use demuxer::IsoMp4Reader;
+pub use demuxer::{BatchTrackStorage, IsoMp4Reader};

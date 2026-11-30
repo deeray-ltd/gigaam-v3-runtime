@@ -20,5 +20,6 @@ mod logical;
 mod mappings;
 mod page;
 mod physical;
+mod replay;
 
 pub use demuxer::OggReader;

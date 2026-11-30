@@ -107,7 +107,7 @@ impl PacketParser for VorbisPacketParser {
     }
 }
 
-pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
+pub fn detect(serial: u32, buf: &[u8], bounded_config: bool) -> Result<Option<Box<dyn Mapper>>> {
     // The identification header packet must be the correct size.
     if buf.len() != VORBIS_IDENTIFICATION_HEADER_SIZE {
         return Ok(None);
@@ -137,7 +137,7 @@ pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
     track.with_codec_params(CodecParameters::Audio(codec_params));
 
     // Instantiate the Vorbis mapper.
-    let mapper = Box::new(VorbisMapper { track, ident, parser: None, has_setup_header: false });
+    let mapper = Box::new(VorbisMapper { track, ident, parser: None, has_setup_header: false, config_frozen: bounded_config });
 
     Ok(Some(mapper))
 }
@@ -147,6 +147,7 @@ struct VorbisMapper {
     ident: IdentHeader,
     parser: Option<VorbisPacketParser>,
     has_setup_header: bool,
+    config_frozen: bool,
 }
 
 impl Mapper for VorbisMapper {
@@ -193,6 +194,16 @@ impl Mapper for VorbisMapper {
         }
     }
 
+    fn set_decoder_config(&mut self, config: Box<[u8]>) {
+        if let Some(params) = self.track.codec_params.as_mut().and_then(|params| params.audio_mut()) {
+            params.with_extra_data(config);
+        }
+    }
+
+    fn freeze_decoder_config(&mut self) {
+        self.config_frozen = true;
+    }
+
     fn map_packet(&mut self, packet: &[u8]) -> Result<MapResult> {
         let mut reader = BufReader::new(packet);
 
@@ -231,28 +242,31 @@ impl Mapper for VorbisMapper {
                     Ok(MapResult::SideData { data: SideData::Metadata { rev, side_data } })
                 }
                 VORBIS_PACKET_TYPE_SETUP => {
-                    // Safety: Audio codec parameters are always available if mapper is
-                    // instantiated.
-                    let audio_codec_params = self
-                        .track
-                        .codec_params
-                        .as_mut()
-                        .expect("codec params always available if mapper is instantiated")
-                        .audio_mut()
-                        .expect("codec params are always audio if mapper is instantiated");
+                    if !self.config_frozen {
+                        // Safety: Audio codec parameters are always available if mapper is
+                        // instantiated.
+                        let audio_codec_params = self
+                            .track
+                            .codec_params
+                            .as_mut()
+                            .expect("codec params always available if mapper is instantiated")
+                            .audio_mut()
+                            .expect("codec params are always audio if mapper is instantiated");
 
-                    // Take the extra to extend it with the additional setup header.
-                    let mut extra_data = audio_codec_params
-                        .extra_data
-                        .take()
-                        .expect("extra data always available if mapper is instantiated")
-                        .into_vec();
+                        // Take the extra to extend it with the additional setup header.
+                        let mut extra_data = audio_codec_params
+                            .extra_data
+                            .take()
+                            .expect("extra data always available if mapper is instantiated")
+                            .into_vec();
 
-                    // Append the setup header to the extra data.
-                    extra_data.extend_from_slice(packet);
+                        // Append the setup header to the extra data.
+                        extra_data.extend_from_slice(packet);
 
-                    // Put back the extra data on the audio codec parameters.
-                    audio_codec_params.with_extra_data(extra_data.into_boxed_slice());
+                        // Put back the extra data on the audio codec parameters.
+                        audio_codec_params.with_extra_data(extra_data.into_boxed_slice());
+
+                    }
 
                     // Try to read the setup header.
                     if let Ok(modes) = read_setup(&mut BufReader::new(packet), &self.ident) {

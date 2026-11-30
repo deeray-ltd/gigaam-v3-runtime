@@ -44,6 +44,48 @@ pub struct TrunAtom {
 }
 
 impl TrunAtom {
+    /// Fixed wire representation for a deferred run. Sample tables remain in the source.
+    pub(crate) fn batch_snapshot(&self) -> symphonia_core::errors::Result<[u64; 16]> {
+        use symphonia_core::errors::Error;
+        if !self.sample_duration.is_empty() || !self.sample_size.is_empty() || !self.sample_flags.is_empty() {
+            return Err(Error::DecodeError("isomp4: run is not source-backed"));
+        }
+        let source = self.source.ok_or(Error::DecodeError("isomp4: missing run source"))?;
+        let mut out = [0u64; 16];
+        out[0] = u64::from(self.flags); out[1] = u64::from(self.sample_count);
+        if let Some(offset) = self.data_offset { out[2] |= 1; out[3] = u64::from(offset as u32); }
+        if let Some(flags) = self.first_sample_flags { out[2] |= 2; out[4] = u64::from(flags); }
+        out[5] = source.start; out[6] = u64::from(source.count); out[7] = u64::from(source.width);
+        if let Some(offset) = source.duration_offset { out[2] |= 4; out[8] = u64::try_from(offset).map_err(|_| Error::DecodeError("isomp4: run offset overflow"))?; }
+        if let Some(offset) = source.size_offset { out[2] |= 8; out[9] = u64::try_from(offset).map_err(|_| Error::DecodeError("isomp4: run offset overflow"))?; }
+        out[10] = self.total_sample_size; out[11] = self.total_sample_duration;
+        Ok(out)
+    }
+
+    pub(crate) fn from_batch_snapshot(input: &[u64]) -> symphonia_core::errors::Result<Self> {
+        use symphonia_core::errors::Error;
+        if input.len() != 16 || input[2] & !15 != 0 { return Err(Error::DecodeError("isomp4: invalid run snapshot")); }
+        let u32v = |value| u32::try_from(value).map_err(|_| Error::DecodeError("isomp4: invalid run snapshot"));
+        let usizev = |value| usize::try_from(value).map_err(|_| Error::DecodeError("isomp4: invalid run snapshot"));
+        let flags = u32v(input[0])?;
+        let sample_count = u32v(input[1])?;
+        let count = u32v(input[6])?;
+        let width = u32v(input[7])?;
+        if count != sample_count { return Err(Error::DecodeError("isomp4: invalid run sample count")); }
+        let duration_offset = if input[2] & 4 != 0 { Some(usizev(input[8])?) } else { None };
+        let size_offset = if input[2] & 8 != 0 { Some(usizev(input[9])?) } else { None };
+        for offset in [duration_offset, size_offset].into_iter().flatten() {
+            if offset.checked_add(4).is_none_or(|end| end > width as usize) {
+                return Err(Error::DecodeError("isomp4: invalid run field offset"));
+            }
+        }
+        Ok(Self { flags, sample_count, data_offset: if input[2] & 1 != 0 { Some(u32v(input[3])? as i32) } else { None },
+            first_sample_flags: if input[2] & 2 != 0 { Some(u32v(input[4])?) } else { None },
+            source: Some(RunFields { start: input[5], count, width, duration_offset, size_offset }),
+            sample_duration: Vec::new(), sample_size: Vec::new(), sample_flags: Vec::new(),
+            total_sample_size: input[10], total_sample_duration: input[11] })
+    }
+
     // Track fragment run atom flags.
     const DATA_OFFSET_PRESENT: u32 = 0x1;
     const FIRST_SAMPLE_FLAGS_PRESENT: u32 = 0x4;

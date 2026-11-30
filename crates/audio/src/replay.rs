@@ -87,9 +87,16 @@ impl<F: Read + Write + Seek> ReplayAudio<F> {
         };
         loop {
             checkpoint().map_err(ReplayError::Cancelled)?;
-            let Some(chunk) = decoder
-                .next_chunk(chunk_frames)
-                .map_err(ReplayError::Audio)?
+            let Some(chunk) =
+                decoder
+                    .next_chunk_typed(chunk_frames)
+                    .map_err(|error| match error {
+                        crate::AudioError::Input(message) => ReplayError::Audio(message),
+                        crate::AudioError::Storage(message) => {
+                            ReplayError::Storage(io::Error::other(message))
+                        }
+                        crate::AudioError::Cancelled(message) => ReplayError::Cancelled(message),
+                    })?
             else {
                 break;
             };
@@ -351,6 +358,99 @@ mod tests {
             metadata: AudioMetadata::new(SampleRate::new(16000)?, ChannelCount::new(1)?),
         })))
     }
+    #[test]
+    fn decoder_error_categories_survive_replay() -> Result<(), String> {
+        struct TypedReader(AudioMetadata, crate::AudioError);
+        impl FileChunkReader for TypedReader {
+            fn metadata(&self) -> AudioMetadata {
+                self.0
+            }
+            fn next_audio(&mut self, _: NonZeroUsize) -> Result<Option<DecodedAudio>, String> {
+                Err("legacy path used".into())
+            }
+            fn next_audio_typed(
+                &mut self,
+                _: NonZeroUsize,
+            ) -> Result<Option<DecodedAudio>, crate::AudioError> {
+                Err(self.1.clone())
+            }
+        }
+        let rate = SampleRate::new(16000)?;
+        let metadata = AudioMetadata::new(rate, ChannelCount::new(1)?);
+        for error in [
+            crate::AudioError::Storage("quota".into()),
+            crate::AudioError::Cancelled("cancel".into()),
+        ] {
+            let decoder = FileDecoder::from_reader(Box::new(TypedReader(metadata, error.clone())));
+            let result = ReplayAudio::prepare(
+                decoder,
+                std::io::Cursor::new(Vec::new()),
+                rate,
+                false,
+                || Ok(()),
+            );
+            match (error, result) {
+                (crate::AudioError::Storage(expected), Err(ReplayError::Storage(actual))) => {
+                    assert_eq!(actual.to_string(), expected)
+                }
+                (crate::AudioError::Cancelled(expected), Err(ReplayError::Cancelled(actual))) => {
+                    assert_eq!(actual, expected)
+                }
+                _ => return Err("decoder error category changed during replay".into()),
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn source_and_restore_diagnostics_survive_decoder_and_replay() -> Result<(), String> {
+        struct RestoreFailure {
+            metadata: AudioMetadata,
+            fault: crate::context::SourceFault,
+        }
+        impl FileChunkReader for RestoreFailure {
+            fn metadata(&self) -> AudioMetadata {
+                self.metadata
+            }
+            fn next_audio(&mut self, _: NonZeroUsize) -> Result<Option<DecodedAudio>, String> {
+                self.fault
+                    .record(crate::AudioError::Storage("source read failed".into()));
+                Err("packet restore failed".into())
+            }
+        }
+        let rate = SampleRate::new(16000)?;
+        let metadata = AudioMetadata::new(rate, ChannelCount::new(1)?);
+        let make_decoder = || {
+            let fault = crate::context::SourceFault::default();
+            let mut decoder = FileDecoder::from_reader(Box::new(RestoreFailure {
+                metadata,
+                fault: fault.clone(),
+            }));
+            decoder.set_source_fault(fault);
+            decoder
+        };
+        let expected = "source read failed; packet restore failed";
+        let mut decoder = make_decoder();
+        for _ in 0..2 {
+            assert_eq!(
+                decoder
+                    .next_chunk_typed(NonZeroUsize::new(1).unwrap())
+                    .unwrap_err(),
+                crate::AudioError::Storage(expected.into())
+            );
+        }
+        let result = ReplayAudio::prepare(
+            make_decoder(),
+            std::io::Cursor::new(Vec::new()),
+            rate,
+            false,
+            || Ok(()),
+        );
+        assert!(
+            matches!(result, Err(ReplayError::Storage(error)) if error.to_string() == expected)
+        );
+        Ok(())
+    }
+
     #[test]
     fn cancellation_and_storage_failure_release_decoder() -> Result<(), String> {
         let rate = SampleRate::new(16000)?;

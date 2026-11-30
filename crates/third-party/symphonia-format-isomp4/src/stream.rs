@@ -31,6 +31,11 @@ pub struct SampleTiming {
 }
 
 pub trait TableLookup {
+    fn sequence_info(&self) -> Option<SequenceInfo> { None }
+    fn batch_descriptor(&self) -> Option<crate::demuxer::BatchDescriptor> { None }
+    fn batch_timing(&mut self, _start: u64, _count: u32, _sample: u32) -> Result<Option<SampleTiming>> {
+        decode_error("isomp4: missing batch timing lookup")
+    }
     fn fixed(&mut self, start: u64, index: u32, count: u32, width: u32) -> Result<u64>;
     fn chunk_run(&mut self, start: u64, count: u32, sample: u32) -> Result<Option<StscEntry>>;
     fn run_value(&mut self, run: RunFields, sample: u32, offset: usize) -> Result<u32>;
@@ -95,24 +100,25 @@ pub trait StreamSegment: Send + Sync {
 
 /// Track-to-stream sequencing information.
 #[derive(Copy, Clone, Debug, Default)]
-struct SequenceInfo {
+pub struct SequenceInfo {
     /// The sample number of the first sample of a track in a fragment.
-    first_sample: u32,
+    pub first_sample: u32,
     /// The timestamp of the first sample of a track in a fragment.
-    first_ts: u64,
+    pub first_ts: u64,
     /// The total duration of all samples of a track in a fragment.
-    total_sample_duration: u64,
+    pub total_sample_duration: u64,
     /// The total sample count of a track in a fragment.
-    total_sample_count: u32,
+    pub total_sample_count: u32,
     /// If present in the moof segment, this is the index of the track fragment atom for the track
     /// this sequence information is associated with.
-    traf_idx: Option<usize>,
+    pub traf_idx: Option<usize>,
 }
 
 pub struct MoofSegment {
     moof: MoofAtom,
     moov: Arc<MoovAtom>,
     seq: Vec<SequenceInfo>,
+    batch_sequences: bool,
 }
 
 impl MoofSegment {
@@ -155,23 +161,45 @@ impl MoofSegment {
             seq.push(info);
         }
 
-        MoofSegment { moof, moov, seq }
+        MoofSegment { moof, moov, seq, batch_sequences: false }
     }
 
-    fn deferred_runs(&self, track: usize, traf: &TrafAtom) -> Option<FragmentRuns> {
+    pub fn new_batch(moof: MoofAtom, moov: Arc<MoovAtom>) -> MoofSegment {
+        MoofSegment { moof, moov, seq: Vec::new(), batch_sequences: true }
+    }
+
+    fn sequence(&self, track_num: usize, lookup: &dyn TableLookup) -> Result<SequenceInfo> {
+        if self.batch_sequences {
+            lookup.sequence_info().ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing fragment sequence"))
+        } else {
+            self.seq.get(track_num).copied().ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing fragment sequence"))
+        }
+    }
+
+    fn defaults(&self, track: usize, lookup: &dyn TableLookup) -> Result<(u32, u32)> {
+        if self.batch_sequences {
+            let (_, _, duration, size, _) = lookup.batch_descriptor().and_then(|descriptor| descriptor.trex)
+                .ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing batch trex descriptor"))?;
+            Ok((duration, size))
+        } else {
+            let trex = self.moov.mvex.as_ref().and_then(|mvex| mvex.trexs.get(track))
+                .ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing trex atom"))?;
+            Ok((trex.default_sample_duration, trex.default_sample_size))
+        }
+    }
+
+    fn deferred_runs(&self, traf: &TrafAtom, defaults: (u32, u32)) -> Option<FragmentRuns> {
         let range = traf.deferred?;
-        let trex = &self.moov.mvex.as_ref()?.trexs[track];
         Some(FragmentRuns {
             range, base_pos: traf.tfhd.base_data_offset.unwrap_or(self.moof.moof_base_pos),
-            default_dur: traf.tfhd.default_sample_duration.unwrap_or(trex.default_sample_duration),
-            default_size: traf.tfhd.default_sample_size.unwrap_or(trex.default_sample_size),
+            default_dur: traf.tfhd.default_sample_duration.unwrap_or(defaults.0),
+            default_size: traf.tfhd.default_sample_size.unwrap_or(defaults.1),
         })
     }
 
     /// Try to get the Track Fragment atom associated with the track identified by `track_num`.
-    fn try_get_traf(&self, track_num: usize) -> Option<&TrafAtom> {
-        debug_assert!(track_num < self.seq.len());
-        self.seq[track_num].traf_idx.map(|idx| &self.moof.trafs[idx])
+    fn try_get_traf(&self, sequence: SequenceInfo) -> Option<&TrafAtom> {
+        sequence.traf_idx.and_then(|idx| self.moof.trafs.get(idx))
     }
 }
 
@@ -187,24 +215,22 @@ impl StreamSegment for MoofSegment {
 
     fn sample_timing(&self, track_num: usize, sample_num: u32, lookup: &mut dyn TableLookup) -> Result<Option<SampleTiming>> {
         // Get the track fragment associated with track_num.
-        let traf = match self.try_get_traf(track_num) {
+        let sequence = self.sequence(track_num, lookup)?;
+        if self.batch_sequences && u64::from(sample_num) >= u64::from(sequence.first_sample) + u64::from(sequence.total_sample_count) {
+            return Ok(None);
+        }
+        let traf = match self.try_get_traf(sequence) {
             Some(traf) => traf,
             None => return Ok(None),
         };
 
-        let mut sample_num_rel = sample_num - self.seq[track_num].first_sample;
-        let mut trun_ts_offset = self.seq[track_num].first_ts;
+        let mut sample_num_rel = sample_num - sequence.first_sample;
+        let mut trun_ts_offset = sequence.first_ts;
 
-        let mvex = match self.moov.mvex.as_ref() {
-            Some(v) => v,
-            None => return decode_error("isomp4: fragmented stream missing mvex atom"),
-        };
-        let default_dur = traf
-            .tfhd
-            .default_sample_duration
-            .unwrap_or(mvex.trexs[track_num].default_sample_duration);
+        let defaults = self.defaults(track_num, lookup)?;
+        let default_dur = traf.tfhd.default_sample_duration.unwrap_or(defaults.0);
 
-        if let Some(runs) = self.deferred_runs(track_num, traf) {
+        if let Some(runs) = self.deferred_runs(traf, defaults) {
             let Some(located) = lookup.fragment_run(runs, sample_num_rel)? else { return Ok(None) };
             let within = sample_num_rel - located.first_sample;
             let (ts, dur) = match located.run.source {
@@ -236,13 +262,14 @@ impl StreamSegment for MoofSegment {
 
     fn ts_sample(&self, track_num: usize, ts: u64) -> Result<Option<u32>> {
         // Get the track fragment associated with track_num.
-        let traf = match self.try_get_traf(track_num) {
+        let sequence = match self.seq.get(track_num).copied() { Some(sequence) => sequence, None => return Ok(None) };
+        let traf = match self.try_get_traf(sequence) {
             Some(traf) => traf,
             None => return Ok(None),
         };
 
-        let mut sample_num = self.seq[track_num].first_sample;
-        let mut ts_accum = self.seq[track_num].first_ts;
+        let mut sample_num = sequence.first_sample;
+        let mut ts_accum = sequence.first_ts;
 
         let mvex = match self.moov.mvex.as_ref() {
             Some(v) => v,
@@ -279,7 +306,8 @@ impl StreamSegment for MoofSegment {
         lookup: &mut dyn TableLookup,
     ) -> Result<SampleDataDesc> {
         // Get the track fragment associated with track_num.
-        let traf = match self.try_get_traf(track_num) {
+        let sequence = self.sequence(track_num, lookup)?;
+        let traf = match self.try_get_traf(sequence) {
             Some(t) => t,
             None => return decode_error("isomp4: no track fragment for track"),
         };
@@ -291,17 +319,13 @@ impl StreamSegment for MoofSegment {
             _ => self.moof.moof_base_pos,
         };
 
-        let mut sample_num_rel = sample_num - self.seq[track_num].first_sample;
+        let mut sample_num_rel = sample_num - sequence.first_sample;
         let mut trun_offset = traf_base_pos;
 
-        let mvex = match self.moov.mvex.as_ref() {
-            Some(v) => v,
-            None => return decode_error("isomp4: fragmented stream missing mvex atom"),
-        };
-        let default_size =
-            traf.tfhd.default_sample_size.unwrap_or(mvex.trexs[track_num].default_sample_size);
+        let defaults = self.defaults(track_num, lookup)?;
+        let default_size = traf.tfhd.default_sample_size.unwrap_or(defaults.1);
 
-        if let Some(runs) = self.deferred_runs(track_num, traf) {
+        if let Some(runs) = self.deferred_runs(traf, defaults) {
             let located = lookup.fragment_run(runs, sample_num_rel)?
                 .ok_or(Error::DecodeError("isomp4: sample lies outside its deferred fragment runs"))?;
             let within = sample_num_rel - located.first_sample;
@@ -413,6 +437,41 @@ fn get_chunk_offset(
     }
 }
 
+/// Initial batch segment whose per-ordinal table descriptors live in scratch.
+pub struct BatchMoovSegment { all_ended: bool }
+impl BatchMoovSegment {
+    pub fn new(all_ended: bool) -> Self { Self { all_ended } }
+}
+impl StreamSegment for BatchMoovSegment {
+    fn sequence_num(&self) -> u32 { 0 }
+    fn all_tracks_ended(&self) -> bool { self.all_ended }
+    fn track_sample_range(&self, _track_num: usize) -> Range<u32> { 0..0 }
+    fn track_ts_range(&self, _track_num: usize) -> Range<u64> { 0..0 }
+    fn ts_sample(&self, _track_num: usize, _ts: u64) -> Result<Option<u32>> { Ok(None) }
+    fn sample_timing(&self, _track_num: usize, sample: u32, lookup: &mut dyn TableLookup) -> Result<Option<SampleTiming>> {
+        let descriptor = lookup.batch_descriptor().ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing batch descriptor"))?;
+        lookup.batch_timing(descriptor.stts.0, descriptor.stts.1, sample)
+    }
+    fn sample_data(&self, _track_num: usize, sample: u32, _get_offset: bool,
+        lookup: &mut dyn TableLookup) -> Result<SampleDataDesc> {
+        let descriptor = lookup.batch_descriptor().ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing batch descriptor"))?;
+        let group = lookup.chunk_run(descriptor.stsc.0, descriptor.stsc.1, sample)?
+            .ok_or(symphonia_core::errors::Error::DecodeError("invalid sample index"))?;
+        let sample_in_group = sample - group.first_sample;
+        let chunk = group.first_chunk + sample_in_group / group.samples_per_chunk;
+        let (offset_start, offset_count, width) = descriptor.chunk_offsets
+            .ok_or(symphonia_core::errors::Error::DecodeError("isomp4: missing stco or co64 atom"))?;
+        let base_pos = lookup.fixed(offset_start, chunk, offset_count, width)?;
+        let size = if descriptor.sample_size.0 {
+            u32::try_from(lookup.fixed(descriptor.sample_size.1, sample, descriptor.sample_size.2, 4)?)
+                .map_err(|_| symphonia_core::errors::Error::DecodeError("invalid stsz entry"))?
+        } else {
+            u32::try_from(descriptor.sample_size.1).map_err(|_| symphonia_core::errors::Error::DecodeError("invalid constant sample size"))?
+        };
+        Ok(SampleDataDesc { base_pos, offset: None, size })
+    }
+}
+
 pub struct MoovSegment {
     moov: Arc<MoovAtom>,
 }
@@ -434,6 +493,10 @@ impl StreamSegment for MoovSegment {
         // The end of a fragmented MP4 can only be detected by an EOF.
         if self.moov.is_fragmented() {
             return false;
+        }
+
+        if let Some(all_ended) = self.moov.batch_all_tracks_ended {
+            return all_ended;
         }
 
         // If a track does not end in this segment, then this cannot be the last segment.

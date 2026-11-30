@@ -61,6 +61,73 @@ impl From<std::io::Error> for EbmlError {
 
 pub type Result<T> = std::result::Result<T, EbmlError>;
 
+pub(crate) fn terminal_seek_error(error: EbmlError) -> symphonia_core::errors::Error {
+    match error {
+        EbmlError::IoError(error) => symphonia_core::errors::Error::IoError(error),
+        other => symphonia_core::errors::Error::IoError(std::io::Error::other(
+            symphonia_core::errors::Error::from(other),
+        )),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReplayBoundary;
+
+impl std::fmt::Display for ReplayBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("out of bounds")
+    }
+}
+impl std::error::Error for ReplayBoundary {}
+
+/// A bounded header reader that distinguishes its logical boundary from a
+/// physical source failure. The absolute source cursor is checked before each
+/// operation; no position inferred after a failed read is used.
+pub(crate) struct ReplayReader<'a, R: ReadEbml> {
+    inner: &'a mut R,
+    end: u64,
+}
+impl<R: ReadEbml> ReplayReader<'_, R> {
+    fn ensure(&self, count: u64) -> std::io::Result<()> {
+        if self.inner.pos().checked_add(count).is_none_or(|end| end > self.end) {
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, ReplayBoundary))
+        } else { Ok(()) }
+    }
+}
+impl<R: ReadEbml> ReadBytes for ReplayReader<'_, R> {
+    fn read_byte(&mut self) -> std::io::Result<u8> {
+        self.ensure(1)?; self.inner.read_byte()
+    }
+    fn read_double_bytes(&mut self) -> std::io::Result<[u8; 2]> {
+        self.ensure(2)?; self.inner.read_double_bytes()
+    }
+    fn read_triple_bytes(&mut self) -> std::io::Result<[u8; 3]> {
+        self.ensure(3)?; self.inner.read_triple_bytes()
+    }
+    fn read_quad_bytes(&mut self) -> std::io::Result<[u8; 4]> {
+        self.ensure(4)?; self.inner.read_quad_bytes()
+    }
+    fn read_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.end.checked_sub(self.inner.pos())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, ReplayBoundary))?;
+        let count = usize::try_from(remaining.min(u64::try_from(buf.len()).map_err(std::io::Error::other)?))
+            .map_err(std::io::Error::other)?;
+        self.inner.read_buf(&mut buf[..count])
+    }
+    fn read_buf_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.ensure(u64::try_from(buf.len()).map_err(std::io::Error::other)?)?;
+        self.inner.read_buf_exact(buf)
+    }
+    fn scan_bytes_aligned<'a>(&mut self, pattern: &[u8], align: usize, buf: &'a mut [u8]) -> std::io::Result<&'a mut [u8]> {
+        self.ensure(u64::try_from(buf.len()).map_err(std::io::Error::other)?)?;
+        self.inner.scan_bytes_aligned(pattern, align, buf)
+    }
+    fn ignore_bytes(&mut self, count: u64) -> std::io::Result<()> {
+        self.ensure(count)?; self.inner.ignore_bytes(count)
+    }
+    fn pos(&self) -> u64 { self.inner.pos() }
+}
+
 /// The I/O traits that all readers of `EbmlIterator` must implement.
 pub(crate) trait ReadEbml: ReadBytes + SeekBuffered + Seek {}
 
@@ -274,6 +341,12 @@ pub(crate) struct EbmlIteratorState<S: EbmlSchema> {
     pos: u64,
 }
 
+impl<S: EbmlSchema> Clone for EbmlIteratorState<S> {
+    fn clone(&self) -> Self {
+        Self { stack: self.stack.clone(), current: self.current, pos: self.pos }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum BinaryData {
     Inline(Box<[u8]>),
@@ -294,13 +367,27 @@ pub(crate) struct EbmlIterator<R: ReadEbml, S: EbmlSchema> {
     len: Option<u64>,
     /// Whether opt-in element reads may skip or retain ranges in the seekable source.
     defer_data: bool,
+    batch_audio: bool,
+    replay_headers: bool,
 }
 
 impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     pub(crate) fn new(reader: R, schema: S, len: Option<u64>, defer_data: bool) -> Self {
         // Pre-allocate the iteration stack.
         let stack = Vec::with_capacity(S::MAX_DEPTH);
-        Self { reader, schema, stack, current: None, len, defer_data }
+        Self { reader, schema, stack, current: None, len, defer_data, batch_audio: false, replay_headers: false }
+    }
+
+    pub(crate) fn set_batch_audio(&mut self) {
+        self.batch_audio = true;
+    }
+
+    pub(crate) fn batch_audio(&self) -> bool {
+        self.batch_audio
+    }
+
+    pub(crate) fn set_replay_headers(&mut self, enabled: bool) {
+        self.replay_headers = enabled;
     }
 
     /// Get a reference to the schema being used by the EBML reader.
@@ -406,7 +493,9 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     where
         R: MediaSource,
     {
-        self.reader.seek(SeekFrom::Start(state.pos))?;
+        if self.reader.seek(SeekFrom::Start(state.pos))? != state.pos {
+            return Err(EbmlError::SeekOutOfRange);
+        }
         self.current = state.current;
         self.stack = state.stack;
         Ok(())
@@ -515,7 +604,13 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         let depth = self.depth();
 
         // Read an EBML element header.
-        let header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+        let header = if self.replay_headers {
+            let end = self.len.ok_or(EbmlError::SeekOutOfRange)?;
+            let mut reader = ReplayReader { inner: &mut self.reader, end };
+            EbmlElementHeader::read(&mut reader, depth, &self.schema)?
+        } else {
+            EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?
+        };
 
         // let indent = 2 * header.depth as usize;
         // log::trace!(
@@ -853,6 +948,32 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         }
     }
 
+    /// Retain enough bytes to recognize any registered identifier. A longer
+    /// non-NUL value cannot match a registered identifier.
+    pub(crate) fn read_batch_identifier(&mut self, max_len: usize) -> Result<String> {
+        Ok(self.read_batch_identifier_option(max_len)?.unwrap_or_else(String::new))
+    }
+
+    pub(crate) fn read_batch_identifier_option(&mut self, max_len: usize) -> Result<Option<String>> {
+        let range = self.take_data_range(EbmlDataType::String)?;
+        if range.is_empty() { return Ok(None); }
+        let limit = max_len.checked_add(1).ok_or(EbmlError::BufferTooSmall)?;
+        let size = usize::try_from((range.end - range.start).min(
+            u64::try_from(limit).map_err(|_| EbmlError::BufferTooSmall)?,
+        )).map_err(|_| EbmlError::BufferTooSmall)?;
+        let mut bytes = vec![0; size];
+        self.with_replay_range(range.start, u64::try_from(size).map_err(|_| EbmlError::BufferTooSmall)?, |mut reader| {
+            reader.read_buf_exact(&mut bytes)?;
+            Ok(())
+        }).map_err(|error| match error {
+            symphonia_core::errors::Error::IoError(error) => EbmlError::IoError(error),
+            _ => EbmlError::ElementError("mkv: could not read identifier"),
+        })?;
+        let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+        if end > max_len { return Ok(Some(String::new())); }
+        Ok(Some(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+    }
+
     fn seek_exact(&mut self, pos: u64) -> Result<()> {
         if self.reader.seek_buffered(pos) != pos && self.reader.seek(SeekFrom::Start(pos))? != pos {
             return Err(EbmlError::SeekOutOfRange);
@@ -877,6 +998,49 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         let value = value?;
         restored?;
         Ok(value)
+    }
+
+    pub(crate) fn with_replay_range<T>(
+        &mut self,
+        start: u64,
+        len: u64,
+        f: impl FnOnce(ReplayReader<'_, R>) -> symphonia_core::errors::Result<T>,
+    ) -> symphonia_core::errors::Result<T> {
+        let end = start.checked_add(len).ok_or(EbmlError::SeekOutOfRange)?;
+        if self.len.is_none_or(|length| end > length) {
+            return Err(EbmlError::SeekOutOfRange.into());
+        }
+        let saved = self.reader.pos();
+        self.seek_exact(start).map_err(terminal_seek_error)?;
+        let result = f(ReplayReader { inner: &mut self.reader, end });
+        let restore = self.seek_exact(saved).map_err(terminal_seek_error);
+        match result {
+            Ok(value) => { restore?; Ok(value) }
+            Err(error) => {
+                symphonia_core::packet::complete_packet_range(Err(error), restore)?;
+                unreachable!("an operation error cannot become success")
+            }
+        }
+    }
+
+    /// Visit a packet range, then restore the structural iterator position.
+    /// The caller must treat a panic or a restoration failure as terminal.
+    pub(crate) fn visit_packet_range(
+        &mut self,
+        start: u64,
+        len: u64,
+        info: symphonia_core::packet::PacketInfo,
+        visitor: &mut dyn symphonia_core::packet::PacketVisitor,
+    ) -> symphonia_core::errors::Result<()> {
+        let end = start.checked_add(len).ok_or(EbmlError::SeekOutOfRange)?;
+        if self.len.is_none_or(|length| end > length) {
+            return Err(EbmlError::SeekOutOfRange.into());
+        }
+        let saved = self.reader.pos();
+        self.seek_exact(start).map_err(terminal_seek_error)?;
+        let visited = symphonia_core::packet::visit_packet_range(&mut self.reader, len, info, visitor);
+        let restored = self.seek_exact(saved).map_err(terminal_seek_error);
+        symphonia_core::packet::complete_packet_range(visited, restored)
     }
 
     /// Retain the current binary element as a source range when deferred reads are enabled.
@@ -1110,4 +1274,78 @@ mod tests {
         assert_eq!(read_signed_vint(&mut BufReader::new(&[0x80])).unwrap(), -63);
         assert_eq!(read_signed_vint(&mut BufReader::new(&[0x40, 0x00])).unwrap(), -8191);
     }
+}
+
+#[cfg(test)]
+mod packet_range_tests {
+    use super::*;
+    use std::io::{self, Cursor, Read, Seek};
+    use symphonia_core::errors::{Error, Result};
+    use symphonia_core::io::{FinitePacketInput, MediaSourceStream, MediaSourceStreamOptions};
+    use symphonia_core::packet::{Packet, PacketInfo, PacketRestoreError, PacketVisitor};
+    use symphonia_core::units::{Duration, Timestamp};
+    use crate::schema::MkvSchema;
+
+    struct Source { inner: Cursor<Vec<u8>>, left_start: bool }
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.inner.read(buf) }
+    }
+    impl Seek for Source {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.left_start && matches!(pos, SeekFrom::Start(0)) {
+                return Err(io::Error::other("restore control"));
+            }
+            let result = self.inner.seek(pos)?;
+            if result != 0 { self.left_start = true; }
+            Ok(result)
+        }
+    }
+    impl MediaSource for Source {
+        fn is_seekable(&self) -> bool { true }
+        fn byte_len(&self) -> Option<u64> { u64::try_from(self.inner.get_ref().len()).ok() }
+    }
+    struct FailingVisitor;
+    impl PacketVisitor for FailingVisitor {
+        fn visit_owned(&mut self, _: Packet) -> Result<()> { Err(Error::DecodeError("visitor control")) }
+        fn visit_range(&mut self, _: PacketInfo, _: &mut dyn FinitePacketInput) -> Result<()> {
+            Err(Error::DecodeError("visitor control"))
+        }
+    }
+    #[test]
+    fn restore_failure_retains_both_errors() {
+        let source = Source { inner: Cursor::new(vec![0; 2 * 1024 * 1024]), left_start: false };
+        let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
+        let mut it = EbmlIterator::new(stream, MkvSchema, Some(2 * 1024 * 1024), true);
+        let info = PacketInfo::new(1, Timestamp::ZERO, Duration::ZERO);
+        let error = it.visit_packet_range(1024 * 1024, 8, info, &mut FailingVisitor)
+            .expect_err("restore must fail");
+        let Error::IoError(error) = error else { panic!("restore must be a terminal I/O error") };
+        let causes = error.get_ref().and_then(|e| e.downcast_ref::<PacketRestoreError>())
+            .expect("both failures are retained");
+        assert!(matches!(causes.operation, Error::DecodeError("visitor control")));
+        assert!(matches!(causes.restore, Error::IoError(_)));
+    }
+    #[test]
+    fn physical_read_failure_supersedes_decode_error() {
+        struct FailsRead(Cursor<Vec<u8>>);
+        impl Read for FailsRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("physical read control"))
+            }
+        }
+        impl Seek for FailsRead {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.0.seek(pos) }
+        }
+        impl MediaSource for FailsRead {
+            fn is_seekable(&self) -> bool { true }
+            fn byte_len(&self) -> Option<u64> { u64::try_from(self.0.get_ref().len()).ok() }
+        }
+        let source = FailsRead(Cursor::new(vec![0; 2 * 1024 * 1024]));
+        let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
+        let mut it = EbmlIterator::new(stream, MkvSchema, Some(2 * 1024 * 1024), true);
+        let info = PacketInfo::new(1, Timestamp::ZERO, Duration::ZERO);
+        let result = it.visit_packet_range(1024 * 1024, 8, info, &mut FailingVisitor);
+        assert!(matches!(result, Err(Error::IoError(_))));
+    }
+
 }

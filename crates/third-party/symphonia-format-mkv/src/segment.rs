@@ -408,15 +408,27 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::Language => {
                     // Mandatory element. Schema-defined default is "eng".
-                    lang = it.read_string()?;
+                    lang = if it.batch_audio() {
+                        Some(it.read_metadata_string()?)
+                    } else {
+                        it.read_string()?
+                    };
                 }
                 MkvElement::LanguageBcp47 => {
                     // Non-mandatory element. No schema-defined default.
-                    lang_bcp47 = Some(it.read_string_no_default()?);
+                    lang_bcp47 = Some(if it.batch_audio() {
+                        it.read_metadata_string()?
+                    } else {
+                        it.read_string_no_default()?
+                    });
                 }
                 MkvElement::CodecId => {
                     // Mandatory element. No schema-defined default.
-                    codec_id = Some(it.read_string_no_default()?);
+                    codec_id = Some(if it.batch_audio() {
+                        it.read_batch_identifier(crate::codecs::MAX_CODEC_ID_LEN)?
+                    } else {
+                        it.read_string_no_default()?
+                    });
                 }
                 MkvElement::CodecPrivate => {
                     // Non-mandatory element.
@@ -436,7 +448,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::BlockAdditionMapping => {
                     // Non-mandatory element.
-                    block_addition_mappings.push(it.read_master_element()?);
+                    let mapping = it.read_master_element()?;
+                    if !it.batch_audio() {
+                        block_addition_mappings.push(mapping);
+                    }
                 }
                 MkvElement::DefaultDuration => {
                     // Non-mandatory. May not be 0. No schema-defined default.
@@ -690,6 +705,15 @@ impl EbmlElement<MkvSchema> for BlockAdditionMappingElement {
                 }
                 MkvElement::BlockAddIdExtraData => {
                     // Non-manadatory element. Interpret block addition type ID as FourCC.
+                    if it.batch_audio() {
+                        // The batch reader does not publish video additions, but still
+                        // validates their declared range and the surrounding master.
+                        let bytes = block_add_id_type.unwrap_or(0).to_be_bytes();
+                        if matches!(&bytes[4..], b"dvcC" | b"dvvC" | b"hvcE") {
+                            it.read_binary_or_range()?;
+                        }
+                        continue;
+                    }
                     match &u32::to_be_bytes(block_add_id_type.unwrap_or(0) as u32) {
                         b"dvcC" | b"dvvC" => {
                             extra_data = Some(VideoExtraData {
@@ -854,6 +878,8 @@ impl TracksElement {
     }
 }
 
+pub(crate) const SUPPORTED_DOC_TYPES: [&str; 2] = ["matroska", "webm"];
+
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct EbmlHeaderElement {
@@ -925,7 +951,12 @@ impl EbmlElement<MkvSchema> for EbmlHeaderElement {
                 }
                 MkvElement::DocType => {
                     // Mandatory element. No schema-defined default.
-                    doc_type = it.read_string()?;
+                    doc_type = if it.batch_audio() {
+                        let max = SUPPORTED_DOC_TYPES.iter().map(|value| value.len()).max().unwrap_or(0);
+                        it.read_batch_identifier_option(max)?
+                    } else {
+                        it.read_string()?
+                    };
                 }
                 MkvElement::DocTypeVersion => {
                     // Mandatory element. Not not be 0. Schema-defined default is 1.

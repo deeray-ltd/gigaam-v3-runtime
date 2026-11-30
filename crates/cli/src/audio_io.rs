@@ -2,12 +2,19 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 
-use gigaam_audio::{DecodedAudio, EncodedAudio, FileDecoder, FileDecoderProvider, FileDecoders};
+use gigaam_audio::{
+    AudioContext, DecodedAudio, EncodedAudio, FileDecoder, FileDecoderProvider, FileDecoders,
+};
 use std::path::Path;
 use std::sync::Arc;
 
 /// Opens a seekable input using the file formats linked into this CLI build.
+#[cfg(test)]
 pub fn open(path: &Path) -> Result<FileDecoder, String> {
+    open_with_context(path, AudioContext::default())
+}
+
+pub fn open_with_context(path: &Path, context: AudioContext) -> Result<FileDecoder, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let hint = path
         .extension()
@@ -22,7 +29,9 @@ pub fn open(path: &Path) -> Result<FileDecoder, String> {
         #[cfg(feature = "decoders")]
         Arc::new(gigaam_format_codecs::Containers),
     ];
-    let result = FileDecoders::new(providers)?.open(Box::new(file), hint);
+    let result = FileDecoders::new(providers)?
+        .open_with_context(Box::new(file), hint, context)
+        .map_err(|error| error.to_string());
     #[cfg(not(feature = "decoders"))]
     return result.map_err(|error| {
         if error == "audio format is unavailable on this route" {

@@ -21,6 +21,10 @@ exclude = [
     "crates/third-party/symphonia-codec-vorbis",
     "crates/third-party/symphonia-common",
     "crates/third-party/symphonia-format-riff",
+    "crates/third-party/symphonia-core",
+    "crates/third-party/symphonia-codec-aac",
+    "crates/third-party/symphonia-bundle-flac",
+    "crates/third-party/symphonia-bundle-mp3",
 ]
 resolver = "3"
 
@@ -43,3 +47,7 @@ symphonia-format-ogg = { path = "crates/third-party/symphonia-format-ogg" }
 symphonia-codec-vorbis = { path = "crates/third-party/symphonia-codec-vorbis" }
 symphonia-format-riff = { path = "crates/third-party/symphonia-format-riff" }
 symphonia-common = { path = "crates/third-party/symphonia-common" }
+symphonia-core = { path = "crates/third-party/symphonia-core" }
+symphonia-codec-aac = { path = "crates/third-party/symphonia-codec-aac" }
+symphonia-bundle-flac = { path = "crates/third-party/symphonia-bundle-flac" }
+symphonia-bundle-mp3 = { path = "crates/third-party/symphonia-bundle-mp3" }
