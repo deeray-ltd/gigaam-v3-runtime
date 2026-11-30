@@ -267,6 +267,7 @@ impl SampleFormat {
 pub struct FeatureMatrix {
     mel_bins: usize,
     frames: usize,
+    valid_frames: usize,
     values: Vec<f32>,
 }
 
@@ -276,6 +277,7 @@ impl FeatureMatrix {
         Ok(Self {
             mel_bins,
             frames,
+            valid_frames: frames,
             values,
         })
     }
@@ -297,6 +299,18 @@ impl FeatureMatrix {
         self.frames
     }
 
+    /// Restricts the valid prefix without changing shape, layout, or stored values.
+    pub fn with_valid_frame_prefix(mut self, frames: usize) -> Result<Self, String> {
+        if frames > self.valid_frames {
+            return Err(format!(
+                "valid feature prefix {frames} exceeds the current prefix {}",
+                self.valid_frames
+            ));
+        }
+        self.valid_frames = frames;
+        Ok(self)
+    }
+
     pub fn values(&self) -> &[f32] {
         &self.values
     }
@@ -308,6 +322,7 @@ impl FeatureMatrix {
         FeatureMatrixView {
             mel_bins: self.mel_bins,
             frames: self.frames,
+            valid_frames: self.valid_frames,
             values: &self.values,
         }
     }
@@ -349,7 +364,8 @@ impl FeatureMatrix {
             })?;
             values.extend_from_slice(row);
         }
-        Self::new(self.mel_bins, frames, values)
+        Self::new(self.mel_bins, frames, values)?
+            .with_valid_frame_prefix(self.valid_frames.min(end).saturating_sub(start))
     }
 }
 
@@ -361,6 +377,7 @@ impl FeatureMatrix {
 pub struct FeatureMatrixView<'a> {
     mel_bins: usize,
     frames: usize,
+    valid_frames: usize,
     values: &'a [f32],
 }
 
@@ -370,6 +387,7 @@ impl<'a> FeatureMatrixView<'a> {
         Ok(Self {
             mel_bins,
             frames,
+            valid_frames: frames,
             values,
         })
     }
@@ -380,6 +398,11 @@ impl<'a> FeatureMatrixView<'a> {
 
     pub const fn frames(self) -> usize {
         self.frames
+    }
+
+    /// Logical input length, excluding any suffix marked as shape padding.
+    pub const fn valid_frames(self) -> usize {
+        self.valid_frames
     }
 
     pub const fn values(self) -> &'a [f32] {
@@ -393,6 +416,7 @@ impl<'a> FeatureMatrixView<'a> {
         FeatureMatrix {
             mel_bins: self.mel_bins,
             frames: self.frames,
+            valid_frames: self.valid_frames,
             values: self.values.to_vec(),
         }
     }
@@ -433,5 +457,29 @@ impl FrontendMode {
                 "frontend mode must be scalar|batched, got {value:?}"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FeatureMatrix;
+
+    #[test]
+    fn queued_and_sliced_features_keep_the_existing_valid_prefix() -> Result<(), String> {
+        let shaped =
+            FeatureMatrix::from_values(2, 4, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])?;
+        let bounded = shaped.with_valid_frame_prefix(2)?;
+        let queued = bounded.view().to_owned();
+        assert_eq!(queued.frames(), 4);
+        assert_eq!(queued.view().valid_frames(), 2);
+        assert_eq!(queued.values(), bounded.values());
+        assert!(queued.clone().with_valid_frame_prefix(3).is_err());
+
+        let crossing = queued.frame_range(1, 4)?;
+        assert_eq!(crossing.frames(), 3);
+        assert_eq!(crossing.view().valid_frames(), 1);
+        assert_eq!(crossing.values(), [1.0, 2.0, 3.0, 5.0, 6.0, 7.0]);
+        assert_eq!(queued.frame_range(2, 4)?.view().valid_frames(), 0);
+        Ok(())
     }
 }

@@ -114,6 +114,11 @@ produce no decoder call; `PadToWindow` explicitly supplies the configured window
 speech duration remains a strict detector boundary: equality is discarded; minimum silence closes
 a detector span and does not itself force a recognition group boundary.
 
+When an explicitly padded batch span has frames in exact mode, the CTC encoder receives
+that real feature count as its logical length. The model still receives the configured
+tensor shape. Short spans that need padding to produce features keep their padded
+context. RNN-T and live stream windows use the lengths of their prepared tensors.
+
 Window timings and evidence temporal fields use the original channel clock, including any
 synthetic window padding. Evidence retains local feature/token coordinates and the exact integer
 `frontend_origin_sample` of the crop. The source offset of a local token is that origin divided
