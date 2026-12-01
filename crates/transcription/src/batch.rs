@@ -72,6 +72,14 @@ struct RecognitionGroup {
     end: usize,
 }
 
+fn batch_window_frames(samples: usize, fft: usize, hop: usize) -> usize {
+    if samples > fft {
+        1 + (samples - fft) / hop
+    } else {
+        0
+    }
+}
+
 fn recognition_groups(
     segments: &[SpeechSegment],
     window_samples: usize,
@@ -542,6 +550,10 @@ impl<D: WindowDecoder> BatchTranscriber<D> {
         let feature_count = self.frontend.frame_count(sample_count)?;
         let hop = self.frontend.hop_length();
         let fft_length = self.frontend.fft_length();
+        // A short span may need explicit padding to produce any features. Otherwise the
+        // padded shape has the same leading features as a window over just the real span.
+        let real_feature_count = (padded.is_some() && input_length > fft_length)
+            .then(|| batch_window_frames(input_length, fft_length, hop));
         let length = usize_to_u64_checked(sample_count)
             .map_err(|error| format!("batch span length: {error}"))?;
         let width = usize_to_u64_checked(full_length)
@@ -583,11 +595,7 @@ impl<D: WindowDecoder> BatchTranscriber<D> {
             let span = last_sample
                 .checked_sub(first_sample)
                 .ok_or_else(|| "batch window sample range is inverted".to_owned())?;
-            let frame_count = if span > fft_length {
-                1 + (span - fft_length) / hop
-            } else {
-                0
-            };
+            let frame_count = batch_window_frames(span, fft_length, hop);
             let last_frame = first_frame
                 .checked_add(frame_count)
                 .ok_or_else(|| "batch feature frame range overflows".to_owned())?
@@ -612,6 +620,11 @@ impl<D: WindowDecoder> BatchTranscriber<D> {
                             None => read_samples(range),
                         },
                     )?;
+            let features = match real_feature_count {
+                Some(count) => features
+                    .with_valid_frame_prefix(count.min(last_frame).saturating_sub(first_frame))?,
+                None => features,
+            };
             self.timings
                 .add_frontend(frontend_started.elapsed().as_secs_f64());
             let real_end_sample = origin
@@ -706,7 +719,7 @@ mod tests {
     use crate::vad_policy::{
         VadDurations, VadPadding, VadPolicyConfig, VadThresholds, segments_from_probabilities,
     };
-    use gigaam_audio::{ChannelAudio, ChannelAudioView, SampleRate};
+    use gigaam_audio::{ChannelAudio, ChannelAudioView, FeatureMatrix, SampleRate};
     use gigaam_recognition::{
         Decoded, ExecutionControl, ExecutionState, FrameRate, SpeechProbabilityDetector, Token,
         WindowDecoder, Word,
@@ -1100,7 +1113,7 @@ mod tests {
         assert!(recognition_groups(&equal, 1_536, &control).is_err());
     }
 
-    struct FeatureRecorder(Arc<Mutex<Vec<Vec<f32>>>>);
+    struct FeatureRecorder(Arc<Mutex<Vec<FeatureMatrix>>>);
 
     impl WindowDecoder for FeatureRecorder {
         fn silence_capability(&self) -> gigaam_recognition::SilenceCapability {
@@ -1116,7 +1129,7 @@ mod tests {
             self.0
                 .lock()
                 .expect("feature recording lock is not poisoned")
-                .push(features.values().to_vec());
+                .push(features.to_owned());
             Decoded::new(
                 vec![Word::new("word".into(), 0.0, 0.01)?],
                 vec![false; features.frames()],
@@ -1124,6 +1137,76 @@ mod tests {
                 0.0,
             )
         }
+    }
+
+    #[test]
+    fn padded_batch_keeps_shape_and_the_exact_features_for_ordinary_spans() -> Result<(), String> {
+        let samples = [0.0, -0.25, 0.5, 0.75, -0.5, -0.125, 0.625];
+        for centered in [false, true] {
+            let frontend = test_support::frontend_with_centering(16, centered);
+            let record = |samples: &[f32], padding| -> Result<Option<FeatureMatrix>, String> {
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                let mut batch = BatchTranscriber::new(BatchSetup {
+                    decoder: FeatureRecorder(captured.clone()),
+                    frontend: frontend.clone(),
+                    config: BatchConfig::new(frontend.sample_rate(), 1.0, 0.0, padding)?,
+                    control: ExecutionControl::without_deadline(),
+                    observations: ObservationMode::disabled(),
+                })?;
+                batch.transcribe_channel(&ChannelAudio::new(samples.to_vec())?)?;
+                let mut records = captured.lock().map_err(|e| e.to_string())?;
+                assert!(records.len() <= 1);
+                Ok(records.pop())
+            };
+            for length in 3..=samples.len() {
+                let padded = record(&samples[..length], PadPolicy::PadToWindow)?
+                    .ok_or("explicit padding must supply one configured window")?;
+                assert_eq!(padded.frames(), 7);
+                let exact = record(&samples[..length], PadPolicy::Exact)?;
+                if length <= 4 {
+                    assert!(exact.is_none());
+                    assert_eq!(padded.view().valid_frames(), padded.frames());
+                } else {
+                    let exact = exact.ok_or("ordinary span must retain its own frontend")?;
+                    assert_eq!(padded.view().valid_frames(), exact.frames());
+                    assert_eq!(padded.frame_range(0, exact.frames())?, exact);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn padded_vad_span_uses_its_own_features_at_a_nonzero_source_offset() -> Result<(), String> {
+        let mut samples = vec![0.0; 2_048];
+        samples[512..1_536].fill(0.25);
+        let input = ChannelAudio::new(samples)?;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut batch = vad_batch(
+            FeatureRecorder(captured.clone()),
+            vad_config(PadPolicy::PadToWindow, 0.128),
+            ObservationMode::disabled(),
+            ExecutionControl::without_deadline(),
+        );
+        let output = batch.transcribe_channel_with_vad(
+            &input,
+            &mut vad(vec![0.0, 1.0, 1.0, 0.0]),
+            vad_policy(0.0),
+        )?;
+        assert_eq!(output.windows(), 1);
+        assert_eq!(
+            output
+                .words()
+                .first()
+                .ok_or("missing control word")?
+                .start(),
+            0.032
+        );
+        let records = captured.lock().map_err(|e| e.to_string())?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].frames(), 1_023);
+        assert_eq!(records[0].view().valid_frames(), 511);
+        Ok(())
     }
 
     #[test]

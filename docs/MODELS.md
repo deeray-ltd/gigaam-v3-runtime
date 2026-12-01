@@ -83,6 +83,12 @@ Tensor-name values are comma-separated, nonempty, and unique. Their V1 arities a
 The array order gives the typed data/length and recurrent/joint roles; callers do not
 choose these roles through positional command-line configuration.
 
+A CTC encoder returns the number of valid time rows through the named length output.
+For a single input, this is one signed 32-bit or 64-bit integer in a scalar or a
+one-element vector. The value may range from zero to the size of the score tensor's
+time axis. An empty feature input can only have zero valid rows. The runtime
+validates the full tensor and gives only the valid prefix to the decoder.
+
 ## Artifacts
 
 The frontend tables have fixed roles and names:

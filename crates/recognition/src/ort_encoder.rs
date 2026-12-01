@@ -26,14 +26,15 @@ use gigaam_model_package::{
 use ort::ep::CUDA;
 #[cfg(feature = "cuda")]
 use ort::ep::cuda::ConvAlgorithmSearch;
-use ort::session::Session;
-use ort::value::Tensor;
+use ort::session::{Session, SessionOutputs};
+use ort::value::{Tensor, TensorElementType};
 
 /// One native encoder session built for one exact provider plan.
 pub struct OrtEncoder {
     session: Session,
     in_names: [String; 2],
     out_name: String,
+    ctc_length_name: Option<String>,
     out_dim: usize,
     /// `false` is `[1, time, dimension]`; `true` is `[1, dimension, time]`.
     dimension_first: bool,
@@ -193,6 +194,8 @@ impl OrtEncoder {
                 tensor_contract.length_input().to_owned(),
             ],
             out_name: tensor_contract.data_output().to_owned(),
+            ctc_length_name: (role == EncoderRole::Ctc)
+                .then(|| tensor_contract.length_output().to_owned()),
             out_dim,
             dimension_first,
             precision,
@@ -233,8 +236,13 @@ impl OrtEncoder {
     ) -> Result<EncodedRnntWindow, String> {
         let mel_bins = features.mel_bins();
         let frames = features.frames();
-        let frame_count = i64::try_from(frames)
-            .map_err(|_| format!("encoder input length {frames} exceeds i64"))?;
+        let input_frames = if self.ctc_length_name.is_some() {
+            features.valid_frames()
+        } else {
+            frames
+        };
+        let frame_count = i64::try_from(input_frames)
+            .map_err(|_| format!("encoder input length {input_frames} exceeds i64"))?;
         let length_tensor =
             Tensor::from_array(([1usize], vec![frame_count])).map_err(|error| error.to_string())?;
         if self.precision == EncoderPrecision::Fp16 {
@@ -250,7 +258,9 @@ impl OrtEncoder {
             let feature_tensor = Tensor::from_array(([1usize, mel_bins, frames], values))
                 .map_err(|error| error.to_string())?;
             let outputs = self.session.run(ort::inputs![self.in_names[0].as_str() => feature_tensor, self.in_names[1].as_str() => length_tensor]).map_err(|error| error.to_string())?;
-            let (shape, data) = outputs[self.out_name.as_str()]
+            let (shape, data) = outputs
+                .get(self.out_name.as_str())
+                .ok_or_else(|| format!("encoder output {} is missing", self.out_name))?
                 .try_extract_tensor::<half::f16>()
                 .map_err(|error| error.to_string())?;
             validate_f16_output(
@@ -259,14 +269,18 @@ impl OrtEncoder {
                 data,
                 ExpectedCardinality::ShapeDerived,
             )?;
-            let (values, count) = reorder_encoder(shape, data, self.out_dim, self.dimension_first)?;
+            let valid = ctc_output_length(&outputs, self.ctc_length_name.as_deref(), input_frames)?;
+            let (values, count) =
+                reorder_encoder(shape, data, self.out_dim, self.dimension_first, valid)?;
             Ok(EncodedRnntWindow::F16(values, count))
         } else {
             let feature_tensor =
                 Tensor::from_array(([1usize, mel_bins, frames], features.values().to_vec()))
                     .map_err(|error| error.to_string())?;
             let outputs = self.session.run(ort::inputs![self.in_names[0].as_str() => feature_tensor, self.in_names[1].as_str() => length_tensor]).map_err(|error| error.to_string())?;
-            let (shape, data) = outputs[self.out_name.as_str()]
+            let (shape, data) = outputs
+                .get(self.out_name.as_str())
+                .ok_or_else(|| format!("encoder output {} is missing", self.out_name))?
                 .try_extract_tensor::<f32>()
                 .map_err(|error| error.to_string())?;
             validate_f32_output(
@@ -275,17 +289,68 @@ impl OrtEncoder {
                 data,
                 ExpectedCardinality::ShapeDerived,
             )?;
-            let (values, count) = reorder_encoder(shape, data, self.out_dim, self.dimension_first)?;
+            let valid = ctc_output_length(&outputs, self.ctc_length_name.as_deref(), input_frames)?;
+            let (values, count) =
+                reorder_encoder(shape, data, self.out_dim, self.dimension_first, valid)?;
             Ok(EncodedRnntWindow::F32(values, count))
         }
     }
 }
 
+fn ctc_output_length(
+    outputs: &SessionOutputs<'_>,
+    name: Option<&str>,
+    input_frames: usize,
+) -> Result<Option<usize>, String> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let value = outputs
+        .get(name)
+        .ok_or_else(|| format!("CTC encoder length output {name} is missing"))?;
+    let length = match value.dtype().tensor_type() {
+        Some(TensorElementType::Int32) => {
+            let (shape, data) = value
+                .try_extract_tensor::<i32>()
+                .map_err(|e| e.to_string())?;
+            i64::from(single_ctc_length(shape, data)?)
+        }
+        Some(TensorElementType::Int64) => {
+            let (shape, data) = value
+                .try_extract_tensor::<i64>()
+                .map_err(|e| e.to_string())?;
+            single_ctc_length(shape, data)?
+        }
+        _ => {
+            return Err(format!(
+                "CTC encoder length output {name} must be Int32 or Int64"
+            ));
+        }
+    };
+    let frames = usize::try_from(length)
+        .map_err(|_| format!("CTC encoder output length {length} is invalid"))?;
+    if input_frames == 0 && frames != 0 {
+        return Err("CTC encoder returned valid frames for an empty feature input".into());
+    }
+    Ok(Some(frames))
+}
+
+fn single_ctc_length<T: Copy>(shape: &[i64], data: &[T]) -> Result<T, String> {
+    match (shape, data) {
+        ([] | [1], [length]) => Ok(*length),
+        _ => Err(format!(
+            "CTC encoder length output must contain one scalar or one vector element, got shape {shape:?}"
+        )),
+    }
+}
+
+/// Copies the valid time prefix from a fully validated native tensor into frame-major storage.
 fn reorder_encoder<T: Copy>(
     shape: &[i64],
     data: &[T],
     out_dim: usize,
     dimension_first: bool,
+    valid_frames: Option<usize>,
 ) -> Result<(Vec<T>, usize), String> {
     let dimensions: Vec<usize> = shape
         .iter()
@@ -294,23 +359,36 @@ fn reorder_encoder<T: Copy>(
                 .map_err(|_| format!("encoder output dimension {dimension} is invalid"))
         })
         .collect::<Result<_, _>>()?;
-    match (dimension_first, dimensions.as_slice()) {
-        (false, [1, output_frames, dimension]) if *dimension == out_dim => {
-            Ok((data.to_vec(), *output_frames))
+    let total_frames = match (dimension_first, dimensions.as_slice()) {
+        (false, [1, frames, dimension]) | (true, [1, dimension, frames])
+            if *dimension == out_dim =>
+        {
+            *frames
         }
-        (true, [1, dimension, output_frames]) if *dimension == out_dim => {
-            let mut values = Vec::with_capacity(data.len());
-            for frame in 0..*output_frames {
-                for dimension_index in 0..*dimension {
-                    values.push(data[dimension_index * output_frames + frame]);
-                }
-            }
-            Ok((values, *output_frames))
+        _ => {
+            return Err(format!(
+                "encoder: unexpected output shape {dimensions:?}, expected dimension {out_dim}"
+            ));
         }
-        _ => Err(format!(
-            "encoder: unexpected output shape {dimensions:?}, expected dimension {out_dim}"
-        )),
+    };
+    let count = valid_frames.unwrap_or(total_frames);
+    if count > total_frames {
+        return Err(format!(
+            "CTC encoder output length {count} exceeds tensor time axis {total_frames}"
+        ));
     }
+    // Full cardinality validation bounds these products and indices by the native slice.
+    let size = count * out_dim;
+    if !dimension_first {
+        return Ok((data[..size].to_vec(), count));
+    }
+    let mut values = Vec::with_capacity(size);
+    for frame in 0..count {
+        for dimension in 0..out_dim {
+            values.push(data[dimension * total_frames + frame]);
+        }
+    }
+    Ok((values, count))
 }
 
 impl Encoder for OrtEncoder {
@@ -339,5 +417,74 @@ fn check_artifact_format(
             Err("TensorRT EP context package requires TensorRT".into())
         }
         (_, ArtifactFormat::Onnx) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reorder_encoder, single_ctc_length};
+    use crate::ScoreDetail;
+    use crate::ctc;
+    use crate::ctc_beam::{CtcBeamInput, CtcBeamOptions, decode};
+
+    #[test]
+    fn padded_ctc_rows_do_not_enter_greedy_or_beam() -> Result<(), String> {
+        // The valid rows select label 0 followed by blank. The excluded rows would
+        // add label 1 to the transcript even at beam width 1.
+        let native = [0.0, -20.0, -20.0, -20.0, -20.0, 0.0, -20.0, 0.0, -20.0];
+        let (full, frames) = reorder_encoder(&[1, 3, 3], &native, 3, false, None)?;
+        let full_tokens = ctc::greedy(&full, frames, 3, 2)?;
+        assert_eq!(
+            full_tokens.iter().map(crate::Token::id).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        let (bounded, frames) = reorder_encoder(&[1, 3, 3], &native, 3, false, Some(2))?;
+        let greedy = ctc::greedy(&bounded, frames, 3, 2)?;
+        let input = CtcBeamInput::new(
+            &bounded,
+            frames,
+            3,
+            CtcBeamOptions {
+                blank: 2,
+                width: 4,
+                detail: ScoreDetail::None,
+            },
+        )?;
+        let beam = decode(&input, || Ok(()))?;
+        assert_eq!(greedy, [crate::Token::new(0, 0)]);
+        assert_eq!(beam.tokens(), greedy);
+        assert_eq!(beam.labels(), [0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn dimension_first_prefix_uses_the_physical_time_stride() -> Result<(), String> {
+        let native = [0_u32, 1, 2, 10, 11, 12];
+        assert_eq!(
+            reorder_encoder(&[1, 2, 3], &native, 2, true, Some(2))?,
+            (vec![0, 10, 1, 11], 2),
+        );
+        assert_eq!(
+            reorder_encoder(&[1, 2, 3], &native, 2, true, None)?,
+            (vec![0, 10, 1, 11, 2, 12], 3),
+        );
+        assert_eq!(
+            reorder_encoder(&[1, 2, 3], &native, 2, true, Some(0))?,
+            (vec![], 0),
+        );
+        assert!(reorder_encoder(&[1, 2, 3], &native, 2, true, Some(4)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_length_is_one_scalar_or_one_batch_entry() -> Result<(), String> {
+        assert_eq!(single_ctc_length(&[], &[0_i32])?, 0);
+        assert_eq!(single_ctc_length(&[1], &[2_i64])?, 2);
+        for shape in [&[1, 1][..], &[2], &[0]] {
+            assert!(single_ctc_length(shape, &[0_i32]).is_err());
+        }
+        assert!(single_ctc_length::<i32>(&[1], &[]).is_err());
+        Ok(())
     }
 }

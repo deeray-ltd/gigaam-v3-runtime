@@ -23,7 +23,7 @@ struct TemporaryPackage {
 }
 
 impl TemporaryPackage {
-    fn new(sample_rate: u32) -> Result<Self, String> {
+    fn new(sample_rate: u32, centered: bool) -> Result<Self, String> {
         let sequence = NEXT_TEMPORARY_PACKAGE.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/gigaam-transcription-test-{}-{sequence}",
@@ -31,7 +31,7 @@ impl TemporaryPackage {
         ));
         fs::create_dir(&root)
             .map_err(|error| format!("create temporary model package: {error}"))?;
-        fs::write(root.join("config.kv"), config(sample_rate))
+        fs::write(root.join("config.kv"), config(sample_rate, centered))
             .map_err(|error| format!("write temporary model configuration: {error}"))?;
         Ok(Self { root })
     }
@@ -81,8 +81,12 @@ pub fn frontend() -> Arc<FrontendProcessor> {
 }
 
 pub fn frontend_at_sample_rate(sample_rate: u32) -> Arc<FrontendProcessor> {
-    let package =
-        TemporaryPackage::new(sample_rate).expect("test frontend package creation must succeed");
+    frontend_with_centering(sample_rate, false)
+}
+
+pub fn frontend_with_centering(sample_rate: u32, centered: bool) -> Arc<FrontendProcessor> {
+    let package = TemporaryPackage::new(sample_rate, centered)
+        .expect("test frontend package creation must succeed");
     package
         .write_f32("stft_window.f32", &[4], &[1.0, 1.0, 1.0, 1.0])
         .expect("test frontend window asset must write");
@@ -102,14 +106,14 @@ pub fn frontend_at_sample_rate(sample_rate: u32) -> Arc<FrontendProcessor> {
     )
 }
 
-fn config(sample_rate: u32) -> String {
+fn config(sample_rate: u32, centered: bool) -> String {
     [
         "format_version=1".to_owned(),
         format!("sample_rate={sample_rate}"),
         "n_mels=2".to_owned(),
         "hop_length=2".to_owned(),
         "n_fft=4".to_owned(),
-        "center=false".to_owned(),
+        format!("center={centered}"),
         "log_clamp_min=0.0001".to_owned(),
         "log_clamp_max=1000.0".to_owned(),
         "frames_per_sec=8.0".to_owned(),
