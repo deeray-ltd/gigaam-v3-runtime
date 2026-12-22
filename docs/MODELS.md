@@ -162,6 +162,26 @@ preparation; this command does not fall back to another builder.
 
 ## Version 3 single-variant metadata
 
+### Choosing a word-timing checkpoint
+
+The [fitted Word Timing v0.1.0 checkpoint](https://huggingface.co/YuriyKrasilnikov/GigaAM-v3-E2E-CTC-Word-Timing/tree/f65d47d57634ecf665dc2a70d8cd8dc002c9e27a)
+and the [original checkpoint](https://huggingface.co/YuriyKrasilnikov/GigaAM-v3-E2E-CTC-Word-Timing/tree/66affbf151dffe30731883e5540e170ab5af96af)
+both identify the model as `v3_e2e_ctc`. The variant selects the model family
+and tokenizer contract. It cannot distinguish these two sets of weights.
+Record the full source commit and keep each exported package in a separate
+directory. Check the selected package before changing the read-only mount.
+Retain the previous directory and its matching provider settings for recovery.
+
+The checkpoints contain PyTorch parameters. Service needs a V3 package with
+frontend tables, the matching vocabulary and tokenizer, and an ONNX graph
+that returns both CTC scores and the number of valid rows. A scores-only
+export loses the encoder length for a padded window. A successful load or a
+matching transcript alone cannot verify that the word times survived export.
+The fitted model card reports recognition regressions and timing limitations.
+Validate the package on representative audio before relying on its intervals.
+
+### Declaring the variant
+
 `VariantPackage` accepts V3 metadata for one explicit variant. Service requires V3 and a
 matching explicit selection; CLI supports that selection while retaining legacy V1/V2 operation
 when none is specified. `variant` is exactly `v3_ctc`, `v3_rnnt`,
