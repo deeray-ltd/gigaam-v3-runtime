@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-api-native"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "gigaam-audio",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-api-openai"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "flate2",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-audio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-model-package",
  "gigaam-primitives",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
  "gigaam-format-codecs",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-format-codecs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
  "opus-decoder",
@@ -375,14 +375,14 @@ dependencies = [
 
 [[package]]
 name = "gigaam-format-raw"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
 ]
 
 [[package]]
 name = "gigaam-format-wav"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
  "gigaam-format-raw",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-model-package"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-primitives",
  "prost",
@@ -399,11 +399,11 @@ dependencies = [
 
 [[package]]
 name = "gigaam-primitives"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "gigaam-recognition"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
  "gigaam-model-package",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-service"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "gigaam-api-native",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-service-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "flate2",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "gigaam-transcription"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gigaam-audio",
  "gigaam-format-codecs",

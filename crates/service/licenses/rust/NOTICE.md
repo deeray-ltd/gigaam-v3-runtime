@@ -15,7 +15,7 @@ locked Cargo metadata and checksum-verified local registry crate archives.
   is a procedural macro are excluded because their code is executed during compilation,
   not statically linked into `asr-serve`.
 - Registry packages: 94; the three selected closures are identical.
-- Cargo.lock SHA-256: `3c67a0947c6c6c45ed6b0964719322296f9477a0012ced8de6833bf6c68d208b`.
+- Cargo.lock SHA-256: `0d41d06407811cadfde149f060442f543b4e5b7ac95a31c525b93f22e7c050db`.
 - Closure SHA-256: `98affff2582578b22dba58653bae839836037f4cf84aa2c0c964660ad34c53b8`.
 - Project workspace code is covered by the parent `COPYING` and `COPYING.LESSER` files.
 
