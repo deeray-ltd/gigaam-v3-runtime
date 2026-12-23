@@ -1,6 +1,6 @@
 # Architecture
 
-GigaAM v3 Runtime is one modular monolith, not a set of network services. It has two
+GigaAM Runtime is one modular monolith, not a set of network services. It has two
 executables:
 
 - asr-serve is the HTTP and WebSocket process.

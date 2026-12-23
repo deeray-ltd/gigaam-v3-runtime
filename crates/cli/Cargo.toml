@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "GigaAM v3 Runtime offline command-line interface boundary."
+description = "GigaAM Runtime offline command-line interface boundary."
 publish = false
 
 [[bin]]

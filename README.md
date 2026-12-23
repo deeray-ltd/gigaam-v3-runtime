@@ -1,15 +1,15 @@
-# GigaAM v3 Runtime
+# GigaAM Runtime
 
-[![Latest release](https://img.shields.io/github/v/release/deeray-ltd/gigaam-v3-runtime)](https://github.com/deeray-ltd/gigaam-v3-runtime/releases/latest)
-[![CI](https://github.com/deeray-ltd/gigaam-v3-runtime/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/deeray-ltd/gigaam-v3-runtime/actions/workflows/ci.yml?query=branch%3Amain)
+[![Latest release](https://img.shields.io/github/v/release/deeray-ltd/gigaam-runtime)](https://github.com/deeray-ltd/gigaam-runtime/releases/latest)
+[![CI](https://github.com/deeray-ltd/gigaam-runtime/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/deeray-ltd/gigaam-runtime/actions/workflows/ci.yml?query=branch%3Amain)
 
-GigaAM v3 Runtime is a Rust speech-recognition runtime for GigaAM v3 model packages.
+GigaAM Runtime is a Rust speech-recognition runtime for GigaAM v3 model packages.
 It prepares audio, runs a selected ONNX Runtime provider, decodes CTC or RNN-T batch
 audio, and serves revisable streaming word and dialog events. Python and a deep-learning
 framework are absent from the serving path; ONNX Runtime is loaded dynamically through an
 explicit shared-library path.
 
-See the [latest release](https://github.com/deeray-ltd/gigaam-v3-runtime/releases/latest)
+See the [latest release](https://github.com/deeray-ltd/gigaam-runtime/releases/latest)
 for its version, image digests and validation boundaries. This README describes the current
 branch; use the documentation at a release tag when deploying that release. Pre-1.0 interfaces
 may change.
@@ -114,7 +114,7 @@ before relying on it, and prefer a CUDA or TensorRT provider for streaming.
 
 Published images are on Docker Hub at [deerayltd/asr](https://hub.docker.com/r/deerayltd/asr).
 The released 0.1.1 images use the legacy V1/V2 paired-package Service contract; consult the
-[pinned 0.1.1 documentation](https://github.com/deeray-ltd/gigaam-v3-runtime/tree/v0.1.1)
+[pinned 0.1.1 documentation](https://github.com/deeray-ltd/gigaam-runtime/tree/v0.1.1)
 for their startup and model requirements. Do not assume an existing release has the V3
 single-variant startup described below. For any later published version, use that version's
 own release notes and documentation before selecting its tag or digest.
@@ -128,12 +128,12 @@ read-only model mount at /app/model.
 
 ~~~sh
 docker buildx build --load --platform linux/amd64 \
-  -f Dockerfile.cpu -t gigaam-v3-runtime:cpu .
+  -f Dockerfile.cpu -t gigaam-runtime:cpu .
 
 docker run --rm -p 127.0.0.1:8080:8080 \
   -e ASR_MODEL_VARIANT=v3_ctc \
   --mount type=bind,src="$PWD/model",dst=/app/model,readonly \
-  gigaam-v3-runtime:cpu
+  gigaam-runtime:cpu
 ~~~
 
 Building an image from source is not the same as validating it: an image built locally must
@@ -170,6 +170,6 @@ particular model, native library, GPU, or deployment.
 
 Copyright (C) 2026 [Yuriy Krasilnikov](https://github.com/YuriyKrasilnikov) and Deeray Ltd.
 
-GigaAM v3 Runtime is free software under the GNU Lesser General Public License, version 3
+GigaAM Runtime is free software under the GNU Lesser General Public License, version 3
 or later. Read [COPYING.LESSER](COPYING.LESSER) and [COPYING](COPYING) for the complete
 terms. Third-party terms are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

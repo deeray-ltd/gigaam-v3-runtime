@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 //
-// This file is part of GigaAM v3 Runtime, free software distributed under
+// This file is part of GigaAM Runtime, free software distributed under
 // the terms of the GNU Lesser General Public License, either version 3 of the
 // License, or (at your option) any later version. See COPYING.LESSER and COPYING
 // for the full terms. There is NO WARRANTY, to the extent permitted by law.
 
-//! GigaAM v3 Runtime Service assembly and process entrypoint.
+//! GigaAM Runtime Service assembly and process entrypoint.
 
 mod admission;
 mod api;

@@ -1,6 +1,6 @@
 # Roadmap
 
-This document records the work that GigaAM v3 Runtime deliberately leaves outside its
+This document records the work that GigaAM Runtime deliberately leaves outside its
 first release, why each item is deferred, and what evidence would unlock it. It carries no
 dates. Items move out of this file only when the release that delivers them lands in
 [CHANGELOG.md](../CHANGELOG.md).
@@ -180,7 +180,7 @@ existing streaming endpoint controls, including optional confirmation of applied
 The shared streaming core and native CTC WebSocket now provide opt-in conservative acoustic
 silence skipping with retained context and source time. Real-model quality and cost acceptance
 and the later Realtime interface join remain open. An existing empty-seam behavior can drop a
-leading word when skipping is off; [issue 39](https://github.com/deeray-ltd/gigaam-v3-runtime/issues/39)
+leading word when skipping is off; [issue 39](https://github.com/deeray-ltd/gigaam-runtime/issues/39)
 tracks that separately. On one short CTC boundary fixture, strict off/on equality failed because
 skipping retained the spoken word that the existing off-path seam discarded; matching decode
 inputs and outputs located the difference after decoding. This observation is specific to that

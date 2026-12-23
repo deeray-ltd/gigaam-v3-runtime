@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Native HTTP and WebSocket API adapter for GigaAM v3 Runtime."
+description = "Native HTTP and WebSocket API adapter for GigaAM Runtime."
 publish = false
 
 [dependencies]

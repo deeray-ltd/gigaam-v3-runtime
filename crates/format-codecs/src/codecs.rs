@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 //
-// This file is part of GigaAM v3 Runtime, free software distributed under
+// This file is part of GigaAM Runtime, free software distributed under
 // the terms of the GNU Lesser General Public License, either version 3 of the
 // License, or (at your option) any later version. See COPYING.LESSER and COPYING
 // for the full terms. There is NO WARRANTY, to the extent permitted by law.
@@ -34,7 +34,7 @@ use symphonia::core::{
 
 /// Opus decoded PCM and pre-skip use this fixed RFC reference clock.
 const OPUS_REFERENCE_SAMPLE_RATE_HZ: u32 = 48_000;
-/// GigaAM v3 Runtime's established decoded Opus delivery rate.
+/// GigaAM Runtime's established decoded Opus delivery rate.
 const OPUS_DELIVERY_SAMPLE_RATE_HZ: u32 = 16_000;
 /// RFC 6716's maximum 120 ms packet duration expressed at the 48 kHz reference clock.
 const OPUS_MAX_SAMPLES_PER_CHANNEL_PER_PACKET: usize = 5_760;

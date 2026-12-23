@@ -1,7 +1,7 @@
 # symphonia-codec-aac 0.6.1
 
 The Symphonia Project Developers distribute this source under the
-[Mozilla Public License 2.0](LICENSE). GigaAM v3 Runtime builds the crate
+[Mozilla Public License 2.0](LICENSE). GigaAM Runtime builds the crate
 from this directory.
 
 - [Upstream revision](https://github.com/pdeljanov/Symphonia/tree/ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee/symphonia-codec-aac)

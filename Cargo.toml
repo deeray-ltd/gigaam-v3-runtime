@@ -33,7 +33,7 @@ version = "0.1.1"
 edition = "2024"
 rust-version = "1.98.0"
 license = "LGPL-3.0-or-later"
-repository = "https://github.com/deeray-ltd/gigaam-v3-runtime"
+repository = "https://github.com/deeray-ltd/gigaam-runtime"
 authors = ["Yuriy Krasilnikov <yury.krasilnikov@gmail.com>", "Deeray Ltd."]
 
 [profile.release]

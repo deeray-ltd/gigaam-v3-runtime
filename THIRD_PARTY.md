@@ -1,6 +1,6 @@
 # Third-party components
 
-GigaAM v3 Runtime is licensed under the GNU Lesser General Public License, version 3 or
+GigaAM Runtime is licensed under the GNU Lesser General Public License, version 3 or
 later; see [COPYING.LESSER](COPYING.LESSER). The components below remain under their own
 terms. This inventory describes the current source and container inputs; it is not legal
 advice, and each component's distributed notice and license remain authoritative.
@@ -79,7 +79,7 @@ final image. Inspect the built images to verify the shipped files.
 
 The ISO-BMFF, Matroska and Ogg format crates use local copies of version 0.6.1 with
 batch read paths. Their MPL-2.0 license and modified source accompany
-the corresponding GigaAM v3 Runtime checkout. See the exact upstream revision and
+the corresponding GigaAM Runtime checkout. See the exact upstream revision and
 archive in the [ISO-BMFF source record](crates/third-party/symphonia-format-isomp4/SOURCE.md)
 [Matroska source record](crates/third-party/symphonia-format-mkv/SOURCE.md) and
 [Ogg source record](crates/third-party/symphonia-format-ogg/SOURCE.md).

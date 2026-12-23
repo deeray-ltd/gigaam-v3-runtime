@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in GigaAM v3 Runtime.
+Thank you for your interest in GigaAM Runtime.
 
 ## Orientation
 

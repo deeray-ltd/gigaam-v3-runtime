@@ -179,10 +179,10 @@ or Python runtime. Mount a valid V3 model read-only and set `ASR_MODEL_VARIANT` 
 exact declared variant (the example uses `v3_ctc`):
 
 ~~~sh
-docker buildx build --load --platform linux/amd64 -f Dockerfile.cpu -t gigaam-v3-runtime:cpu .
+docker buildx build --load --platform linux/amd64 -f Dockerfile.cpu -t gigaam-runtime:cpu .
 docker run --rm -p 8080:8080 \
   -e ASR_MODEL_VARIANT=v3_ctc \
-  --mount type=bind,src="$PWD/model",dst=/app/model,readonly gigaam-v3-runtime:cpu
+  --mount type=bind,src="$PWD/model",dst=/app/model,readonly gigaam-runtime:cpu
 ~~~
 
 CUDA and TensorRT additionally need the host NVIDIA runtime and a supported GPU platform.
