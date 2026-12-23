@@ -1,4 +1,4 @@
-# GigaAM v3 Runtime Rust dependency notices
+# GigaAM Runtime Rust dependency notices
 
 This generated payload covers the exact registry crates statically linked into
 `gigaam-service` for the Linux release target. Do not edit it by hand; run

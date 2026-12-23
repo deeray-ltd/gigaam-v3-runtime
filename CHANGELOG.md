@@ -68,6 +68,11 @@ All notable changes are recorded here. Pre-1.0 releases do not promise a stable 
 
 ### Changed
 
+- Renamed the public project title to `GigaAM Runtime` and repository URL to
+  `https://github.com/deeray-ltd/gigaam-runtime`, while retaining existing crate and
+  binary names, the `deerayltd/asr` image repository, the v1 CUDA graph-assignment
+  fingerprint domain prefix, and existing container license directory paths.
+
 - Recognition `init_runtime` returns an owned `NativeRuntime`. Pass a reference to direct
   recognizer, encoder, and VAD constructors; retain an owner while further sessions may be
   constructed. Service facade callers provide `Some(runtime)` for lazy native VAD, or `None`

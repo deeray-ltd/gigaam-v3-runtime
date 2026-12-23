@@ -1,6 +1,6 @@
 # Design decisions
 
-These are the current durable design choices for GigaAM v3 Runtime. They explain the
+These are the current durable design choices for GigaAM Runtime. They explain the
 present modular-monolith structure; they do not claim that every earlier
 revision used the same structure.
 

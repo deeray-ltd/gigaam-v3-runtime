@@ -2,7 +2,7 @@
 
 The Symphonia Project Developers' upstream source is distributed under the
 [Mozilla Public License 2.0](LICENSE). This directory is the modified source form
-used by GigaAM v3 Runtime.
+used by GigaAM Runtime.
 
 - Upstream source: <https://github.com/pdeljanov/Symphonia/tree/ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee/symphonia-format-ogg>
 - Published crate: <https://static.crates.io/crates/symphonia-format-ogg/symphonia-format-ogg-0.6.1.crate>

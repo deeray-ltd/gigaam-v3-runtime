@@ -1,6 +1,6 @@
 # GigaAM v3 model packs
 
-GigaAM v3 Runtime accepts only a GigaAM v3 model package. Weights, vocabularies, and
+GigaAM Runtime accepts only a GigaAM v3 model package. Weights, vocabularies, and
 the optional VAD graph are external artifacts under their own terms; neither this
 repository nor its container definitions include a model package.
 

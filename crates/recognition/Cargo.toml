@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "GigaAM v3 Runtime recognition contracts, decoding algorithms, and ONNX Runtime execution assembly."
+description = "GigaAM Runtime recognition contracts, decoding algorithms, and ONNX Runtime execution assembly."
 publish = false
 
 [dependencies]

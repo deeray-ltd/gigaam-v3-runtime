@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "GigaAM v3 Runtime batch and streaming transcription workflows."
+description = "GigaAM Runtime batch and streaming transcription workflows."
 publish = false
 
 [dependencies]

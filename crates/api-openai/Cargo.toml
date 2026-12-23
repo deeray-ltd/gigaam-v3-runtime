@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "OpenAI-compatible file transcription adapter for GigaAM v3 Runtime."
+description = "OpenAI-compatible file transcription adapter for GigaAM Runtime."
 publish = false
 
 [dependencies]

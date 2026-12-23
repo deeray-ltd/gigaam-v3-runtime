@@ -2,7 +2,7 @@
 <!-- Copyright (C) 2026 Yuriy Krasilnikov -->
 <!-- Copyright (C) 2026 Deeray Ltd. -->
 
-# GigaAM v3 Runtime Requirements
+# GigaAM Runtime Requirements
 
 ## Scope
 
@@ -11,10 +11,10 @@ and release material describe the same behavior in more detail and do not contra
 
 ## Requirement records
 
-### ID-001 · GigaAM v3 identity
+### ID-001 · GigaAM Runtime identity
 
-- Requirement: The exact public title is `GigaAM v3 Runtime`; the repository URL is
-  `https://github.com/deeray-ltd/gigaam-v3-runtime`; and Yuriy Krasilnikov is the first
+- Requirement: The exact public title is `GigaAM Runtime`; the repository URL is
+  `https://github.com/deeray-ltd/gigaam-runtime`; and Yuriy Krasilnikov is the first
   listed author and copyright holder in every applicable public projection. Public identity,
   package descriptions, runtime behavior, and release artifacts describe this runtime only.
 - Scope: Tracked public text and shipped metadata, including manifests, public
@@ -273,7 +273,7 @@ and release material describe the same behavior in more detail and do not contra
   VAD endpointing; invalid observations and cancellation refuse before candidate state commits.
   The native CTC WebSocket exposes the explicit policy and refuses incompatible threshold,
   model-rate, missing selected VAD asset or runtime capability before upgrade.
-- Source: [Issue 20](https://github.com/deeray-ltd/gigaam-v3-runtime/issues/20); Owner: runtime
+- Source: [Issue 20](https://github.com/deeray-ltd/gigaam-runtime/issues/20); Owner: runtime
   maintainers. Scope: Transcription streaming and native CTC WebSocket configuration; status:
   implemented for this boundary, with real-model and Realtime acceptance tracked separately.
   Validation: controlled call, source-clock, detector and refusal witnesses plus applicable native

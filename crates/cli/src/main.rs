@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Yuriy Krasilnikov
 // Copyright (C) 2026 Deeray Ltd.
 
-//! Binary-only offline command-line entrypoint for GigaAM v3 Runtime.
+//! Binary-only offline command-line entrypoint for GigaAM Runtime.
 
 mod audio_io;
 mod commands;

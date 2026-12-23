@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "GigaAM v3 Runtime audio preparation and frontend boundary."
+description = "GigaAM Runtime audio preparation and frontend boundary."
 publish = false
 
 [dependencies]
