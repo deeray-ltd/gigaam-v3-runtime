@@ -112,12 +112,64 @@ before relying on it, and prefer a CUDA or TensorRT provider for streaming.
 
 ## Docker images
 
-Published images are on Docker Hub at [deerayltd/asr](https://hub.docker.com/r/deerayltd/asr).
-The released 0.1.1 images use the legacy V1/V2 paired-package Service contract; consult the
-[pinned 0.1.1 documentation](https://github.com/deeray-ltd/gigaam-runtime/tree/v0.1.1)
-for their startup and model requirements. Do not assume an existing release has the V3
-single-variant startup described below. For any later published version, use that version's
-own release notes and documentation before selecting its tag or digest.
+Published images are on Docker Hub at [deerayltd/asr](https://hub.docker.com/r/deerayltd/asr)
+under explicit provider tags (`deerayltd/asr:0.2.0-cpu`, `0.2.0-cuda`, and `0.2.0-tensorrt`;
+there is no `latest` tag). Pin the immutable `@sha256` manifest digest and consult the tested
+hardware, native-library, and provider boundaries in the
+[0.2.0 release notes](https://github.com/deeray-ltd/gigaam-runtime/releases/tag/v0.2.0).
+
+### Service contract change and rollback (`0.1.1` vs `0.2.0`)
+
+`0.2.0` changes the `asr-serve` Service contract from paired V1/V2 packages to a single
+external V3 package (`format_version=3`) selected explicitly with `--variant` or
+`ASR_MODEL_VARIANT` (`v3_ctc`, `v3_rnnt`, `v3_e2e_ctc`, or `v3_e2e_rnnt`). Reusing a legacy
+`0.1.1` V1/V2 mount with `0.2.0` startup settings—or omitting `ASR_MODEL_VARIANT`—refuses
+startup explicitly rather than falling back. Established CLI commands retain V1/V2 support
+when `--variant` is omitted. Model and runtime versions remain independent.
+
+- **Selecting and verifying external Word Timing V3 packages:** Both the
+  [Word Timing `v0.1.0` checkpoint](https://huggingface.co/YuriyKrasilnikov/GigaAM-v3-E2E-CTC-Word-Timing/tree/f65d47d57634ecf665dc2a70d8cd8dc002c9e27a)
+  and the [original E2E CTC snapshot](https://huggingface.co/YuriyKrasilnikov/GigaAM-v3-E2E-CTC-Word-Timing/tree/66affbf151dffe30731883e5540e170ab5af96af)
+  declare `variant=v3_e2e_ctc`. Export each offline into its own directory and verify its
+  commit and asset digests before mounting (see [docs/MODELS.md](docs/MODELS.md)):
+
+  ~~~sh
+  python3 scripts/prepare_gpu_model.py export-hf packs/word-timing-v0.1.0 --revision v0.1.0
+  python3 scripts/prepare_gpu_model.py export-hf packs/word-timing-original \
+    --revision 66affbf151dffe30731883e5540e170ab5af96af
+
+  python3 scripts/prepare_gpu_model.py verify-hf packs/word-timing-v0.1.0 \
+    --commit f65d47d57634ecf665dc2a70d8cd8dc002c9e27a \
+    --receipt-sha256 <receipt-sha256>
+
+  docker run --rm -p 127.0.0.1:8080:8080 \
+    -e ASR_MODEL_VARIANT=v3_e2e_ctc \
+    --mount type=bind,src="$PWD/packs/word-timing-v0.1.0",dst=/app/model,readonly \
+    deerayltd/asr:0.2.0-cpu
+  ~~~
+
+  | Package choice | Resolved model commit | `v3_e2e_ctc.onnx` SHA-256 |
+  | --- | --- | --- |
+  | Word Timing `v0.1.0` (`fitted`) | `f65d47d57634ecf665dc2a70d8cd8dc002c9e27a` | `d7a90c3979989f55c0fb223e0515e26bd2134633663dd4a7d37cdfce33e2c535` |
+  | Original E2E CTC (`original`) | `66affbf151dffe30731883e5540e170ab5af96af` | `2c5f9a3aee823fbbbb9e2b729a247c970695ebac0412989a4514e9cbe85797d4` |
+
+  Shared V3 package assets (`PyTorch 2.15.0+cu132`, `onnx 1.24.0`, `sentencepiece 0.2.3`):
+  `config.kv` `749f3f9c20f35e3063ac0f9a5bf1fbc42481c173965e6cd389deb1cb2e34cd7a`,
+  `mel_fbank.f32` `5bd880350fdd11dc81fd37a0051877f51bd30fc43c87071343a2f2d48e7d8824`,
+  `stft_window.f32` `c0d7bc7ef464df0d1e86a91ea572a9bd0ab42218b45a3530597b9d6fc465d2f3`,
+  `tokenizer.model` `0b9a1960898fbfdf5424ab852ea17445eb3da960fba23e977ff100eb0054fbc8`,
+  `vocab.txt` `a5aac1a2913150f1e5400cfca1765406c01d0792c5842e3a1deea85bc8dfbc09`.
+  Check `sha256sum` or `verify-hf` against these digests to distinguish the mounted weights
+  even when both packages produce the same transcript.
+
+- **Rolling back weights on `0.2.0`:** Switch the read-only `/app/model` mount from
+  `packs/word-timing-v0.1.0` to the verified `packs/word-timing-original` directory (or the
+  corresponding prepared TensorRT EPContext package) and restart the container. Neither the
+  `0.2.0` image nor either package directory needs to be rebuilt or overwritten.
+- **Rolling back a full deployment to `0.1.1`:** Retain the prior `0.1.1` image digest, its
+  paired V1/V2 package directory, and its `0.1.1` configuration (without `ASR_MODEL_VARIANT`)
+  together; consult the [pinned 0.1.1 documentation](https://github.com/deeray-ltd/gigaam-runtime/tree/v0.1.1)
+  for its startup and model requirements.
 
 ### Building from source
 

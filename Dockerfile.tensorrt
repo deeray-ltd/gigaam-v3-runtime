@@ -120,7 +120,7 @@ LABEL org.opencontainers.image.title="GigaAM Runtime (TensorRT)" \
       org.opencontainers.image.documentation="https://github.com/deeray-ltd/gigaam-runtime/blob/main/docs/OPERATIONS.md" \
       org.opencontainers.image.vendor="Deeray Ltd." \
       org.opencontainers.image.licenses="LGPL-3.0-or-later" \
-      org.opencontainers.image.version="0.1.1"
+      org.opencontainers.image.version="0.2.0"
 EXPOSE 8080
 USER gigaam
 ENTRYPOINT ["/app/asr-serve", "--model", "/app/model", "--port", "8080"]

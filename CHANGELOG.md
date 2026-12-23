@@ -4,8 +4,21 @@ All notable changes are recorded here. Pre-1.0 releases do not promise a stable 
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-23
+
 ### Added
 
+- Offline Word Timing V3 package preparation and preflight verification
+  (`scripts/prepare_gpu_model.py export-hf` and `verify-hf`) for pinned stable releases
+  or full commits of `YuriyKrasilnikov/GigaAM-v3-E2E-CTC-Word-Timing`, enforcing full
+  FP32 tensor correspondence, a two-output CTC ONNX contract (`log_probs` and
+  `encoded_lengths`), and atomic staging into separate directories for clean rollback.
+- Valid-frame CTC inference honoring encoder `encoded_lengths` across greedy and beam
+  decoding so padded feature frames do not enter decoding.
+- Single-variant V3 package schema (`format_version=3`) with explicit variant selection
+  (`--variant` / `ASR_MODEL_VARIANT` for `v3_ctc`, `v3_rnnt`, `v3_e2e_ctc`, or
+  `v3_e2e_rnnt`) and SentencePiece tokenizer metadata validation, while CLI retains
+  established V1/V2 operation when no explicit variant is supplied.
 - Bounded working memory for the CLI and HTTP batch file paths. Container readers limit
   live track, metadata, and packet state and preserve source positions and decoded audio.
   File reads observe request cancellation. The scratch quota covers format state,
