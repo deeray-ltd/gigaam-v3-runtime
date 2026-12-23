@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Copyright (C) 2026 Yuriy Krasilnikov
+# Copyright (C) 2026 Deeray Ltd.
+
 """Offline GigaAM export and TensorRT EPContext preparation."""
 import argparse
 from pathlib import Path
@@ -58,6 +62,14 @@ def main():
     export.add_argument("--dtype", choices=("fp32", "fp16"), required=True)
     export.add_argument("--device", default="cuda")
     export.add_argument("--download-root")
+    hf = commands.add_parser("export-hf", help="prepare an external FP32 Word Timing V3 package")
+    hf.add_argument("output", type=Path, help="new directory, separate from any installed package")
+    hf.add_argument("--revision", required=True, help="latest, vMAJOR.MINOR.PATCH or a full commit")
+    hf.add_argument("--download-root", type=Path, help="optional Hugging Face cache directory")
+    verify = commands.add_parser("verify-hf", help="check a prepared package against its release receipt")
+    verify.add_argument("package", type=Path)
+    verify.add_argument("--commit", required=True, help="expected full source commit")
+    verify.add_argument("--receipt-sha256", required=True, help="trusted digest from export-hf")
     build = commands.add_parser("build", help="build a TensorRT engine with explicit trtexec options")
     build.add_argument("onnx", type=Path)
     build.add_argument("engine", type=Path)
@@ -72,7 +84,16 @@ def main():
     wrap.add_argument("engine", type=Path)
     wrap.add_argument("output", type=Path)
     args = parser.parse_args()
-    if args.command == "export":
+    if args.command == "export-hf":
+        from word_timing import prepare
+
+        prepare(args.output, args.revision, args.download_root)
+    elif args.command == "verify-hf":
+        from word_timing import verify_package
+
+        verify_package(args.package, args.commit, args.receipt_sha256)
+        print("Verified the selected FP32 package and source revision.")
+    elif args.command == "export":
         import gigaam
         import torch
         args.output.mkdir(parents=True, exist_ok=True)

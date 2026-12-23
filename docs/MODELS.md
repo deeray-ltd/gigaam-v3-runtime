@@ -180,6 +180,44 @@ matching transcript alone cannot verify that the word times survived export.
 The fitted model card reports recognition regressions and timing limitations.
 Validate the package on representative audio before relying on its intervals.
 
+Use `scripts/prepare_gpu_model.py export-hf` in an offline preparation
+environment with the pinned upstream `gigaam` two-output CTC exporter, PyTorch,
+ONNX, SentencePiece, `safetensors`, `omegaconf`, and `huggingface-hub` to
+assemble each checkpoint into its own new directory:
+
+```sh
+# Fitted Word Timing v0.1.0 (or --revision latest for the highest stable vMAJOR.MINOR.PATCH tag)
+python3 scripts/prepare_gpu_model.py export-hf packs/word-timing-v0.1.0 \
+  --revision v0.1.0
+
+# Original E2E CTC snapshot for comparison or rollback
+python3 scripts/prepare_gpu_model.py export-hf packs/word-timing-original \
+  --revision 66affbf151dffe30731883e5540e170ab5af96af
+```
+
+`export-hf` resolves `latest`, an exact stable `vMAJOR.MINOR.PATCH` tag
+(excluding prereleases and draft refs), or a full 40-character lowercase commit
+once before download, verifies all four source files against their recorded
+SHA-256 digests without importing Hub model code, checks full FP32 tensor
+correspondence and the two-output CTC ONNX interface (`features,feature_lengths`
+to `log_probs,encoded_lengths`), and stages into a temporary directory before
+atomically creating the destination so a failed run never overwrites or corrupts
+an existing package. It writes `preparation.json` alongside the closed V3 assets
+and prints its receipt SHA-256. Before mounting or switching a directory, verify
+both the resolved commit and every package file:
+
+```sh
+python3 scripts/prepare_gpu_model.py verify-hf packs/word-timing-v0.1.0 \
+  --commit f65d47d57634ecf665dc2a70d8cd8dc002c9e27a \
+  --receipt-sha256 <trusted-receipt-sha256>
+```
+
+A valid package prepared from another revision, a modified asset, an altered
+receipt, symlinks, or unexpected files fail `verify-hf` explicitly. To roll back,
+point the read-only service mount back to the verified `packs/word-timing-original`
+directory and restart the process; neither the runtime image nor either prepared
+directory needs to be rebuilt.
+
 ### Declaring the variant
 
 `VariantPackage` accepts V3 metadata for one explicit variant. Service requires V3 and a
